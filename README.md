@@ -19,6 +19,17 @@ make run
 `config/dog.json` starts with `"dry_run": true`: the agent decides and logs,
 but every state-changing tool only reports what it would have done.
 
+Or in a container, on the host's network (the backend and the model server
+stay outside it):
+
+```sh
+cp .env.example .env           # the backend login
+docker compose up -d --build
+docker compose exec agent tail -f memory/trace.jsonl   # every decision
+```
+
+`config/` is mounted: after editing it, `docker compose restart agent`.
+
 Talk to it:
 
 ```sh
@@ -44,7 +55,9 @@ curl localhost:8090/messages                                # what it told you
 
 - No task while the robot is ESTOP, DAMPING, not in AUTO, or its data is stale.
 - ERROR and UNINITIALIZED are released by a human; the agent has no tool for it.
-- The agent cancels, pauses or resumes a human's task only on an operator's command.
+- With no operator command waiting, the agent starts nothing but a charge on a
+  low battery, and resumes nothing.
+- The agent cancels or pauses a human's task only on an operator's command.
 - Cancel and pause are never blocked by the robot's state.
 
 Design notes: `proposal.md`, `docs/runtime-agent-plan.md`.
