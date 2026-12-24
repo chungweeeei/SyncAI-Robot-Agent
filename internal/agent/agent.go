@@ -69,7 +69,8 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 	a.mu.Unlock()
 
 	if human {
-		// Only a turn acting on a human's command may touch a human's task.
+		// Only a turn acting on a human's command may touch a human's task or
+		// start one of its own choice.
 		ctx = tool.WithOperator(ctx)
 		last := cmds[len(cmds)-1]
 		if verb := fastVerb(last.Text); verb != "" {

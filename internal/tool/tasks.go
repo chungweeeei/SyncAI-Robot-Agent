@@ -31,6 +31,9 @@ type Deps struct {
 	// ok == false (not warmed up, or stale) blocks everything that moves the robot.
 	Robot  func() (inputs.RobotStatus, bool)
 	Notify func(message string)
+	// ChargeAtPct is the battery level (percent) at or below which the agent may
+	// go and charge without being told to.
+	ChargeAtPct int
 
 	// A cancel is only a request; the tool polls until the task is terminal so
 	// a dispatch right after it is not refused as busy.
@@ -138,6 +141,9 @@ func Builtin(d Deps) []Tool {
 			Check: func(ctx context.Context, args json.RawMessage) error {
 				if err := canTouch(ctx, argID(args)); err != nil {
 					return err
+				}
+				if !FromOperator(ctx) {
+					return errors.New("only an operator's command may resume a task")
 				}
 				return d.robotReady(true)
 			},
@@ -336,6 +342,11 @@ func (d Deps) canDispatch(ctx context.Context, steps []step) error {
 	if err := d.robotReady(needPose); err != nil {
 		return err
 	}
+	if !FromOperator(ctx) {
+		if err := d.mayActAlone(steps); err != nil {
+			return err
+		}
+	}
 	// Asked live, not read from the task_status sensor: that one lags a poll
 	// behind, and a cancel-then-dispatch must see the slot free at once.
 	list, err := d.BE.GetActiveTasks(ctx)
@@ -347,6 +358,21 @@ func (d Deps) canDispatch(ctx context.Context, steps []step) error {
 			continue // the cached list still shows a task that has just ended
 		}
 		return fmt.Errorf("task %s is already running; one task at a time", t.ID)
+	}
+	return nil
+}
+
+// mayActAlone is policy: with no operator command waiting, the only task the
+// agent may start is a charge on a low battery. In code, not only in the
+// prompt: the model has re-run an old command it read in its memory.
+func (d Deps) mayActAlone(steps []step) error {
+	for _, s := range steps {
+		if s.Type != "CHARGE" {
+			return errors.New("no operator command is waiting; on its own the agent may only go and charge")
+		}
+	}
+	if st, _ := d.Robot(); st.Battery > d.ChargeAtPct {
+		return fmt.Errorf("no operator command is waiting and the battery is %d%%, not low", st.Battery)
 	}
 	return nil
 }

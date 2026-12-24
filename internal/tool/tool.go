@@ -113,7 +113,8 @@ func (r *Registry) Call(ctx context.Context, name string, args json.RawMessage) 
 type operatorKey struct{}
 
 // WithOperator marks ctx as acting on a command a human just gave. Only such
-// a turn may cancel or pause a task a human dispatched.
+// a turn may touch a task a human dispatched, resume one, or start one other
+// than a charge on a low battery.
 func WithOperator(ctx context.Context) context.Context {
 	return context.WithValue(ctx, operatorKey{}, true)
 }

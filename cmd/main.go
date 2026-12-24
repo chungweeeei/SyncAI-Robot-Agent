@@ -55,7 +55,8 @@ func run(configPath string, printPrompt bool, log *slog.Logger) error {
 	sensorBE := backend.NewClient(cfg.Backend.URL, time.Second).WithLogin(cfg.Backend.Username, cfg.Backend.Password)
 	toolBE := backend.NewClient(cfg.Backend.URL, 10*time.Second).WithLogin(cfg.Backend.Username, cfg.Backend.Password)
 
-	robot := inputs.NewRobotState(sensorBE, inputs.DefaultRobotStateConfig())
+	robotCfg := inputs.DefaultRobotStateConfig()
+	robot := inputs.NewRobotState(sensorBE, robotCfg)
 	tasks := inputs.NewTaskStatus(sensorBE, inputs.DefaultTaskStatusConfig())
 	box := inbox.New(cfg.Inbox.Addr, cfg.Inbox.Token, log)
 	mem, err := memory.OpenLog(filepath.Join(cfg.MemoryDir, "episodes.jsonl"), 10)
@@ -74,7 +75,7 @@ func run(configPath string, printPrompt bool, log *slog.Logger) error {
 
 	reg := tool.NewRegistry(cfg.DryRun)
 	if err := reg.Add(tool.Builtin(tool.Deps{
-		BE: toolBE, Robot: robot.Current, Notify: box.Notify,
+		BE: toolBE, Robot: robot.Current, Notify: box.Notify, ChargeAtPct: robotCfg.BatteryLowPct,
 		WaitTimeout: 20 * time.Second, WaitPoll: 500 * time.Millisecond,
 	})...); err != nil {
 		return err
