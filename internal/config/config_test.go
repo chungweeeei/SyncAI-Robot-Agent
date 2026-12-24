@@ -29,10 +29,11 @@ func TestLoadRejects(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := map[string][2]string{
-		"unknown key": {`"dry_run": true`, `"dry_runn": true`},
-		"hertz zero":  {`"hertz": 0.033`, `"hertz": 0`},
-		"hertz high":  {`"hertz": 0.033`, `"hertz": 11`},
-		"bad url":     {`http://localhost:3000`, `localhost:3000`},
+		"unknown key":     {`"dry_run": true`, `"dry_runn": true`},
+		"hertz zero":      {`"hertz": 0.033`, `"hertz": 0`},
+		"hertz high":      {`"hertz": 0.033`, `"hertz": 11`},
+		"no charge level": {`"charge_at_pct": 30`, `"charge_at_pct": 0`},
+		"bad url":         {`http://localhost:3000`, `localhost:3000`},
 	}
 	for name, c := range cases {
 		if !strings.Contains(string(good), c[0]) {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/inbox"
+	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/inputs"
 	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/llm"
 	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/memory"
 	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/runtime"
@@ -34,6 +35,16 @@ type Agent struct {
 	Trace io.Writer
 
 	MaxRounds int // LLM round trips per tick
+
+	// Robot is the typed robot state and ChargeLevels the battery levels
+	// (percent, high to low) at which the agent goes to charge by itself.
+	Robot        func() (inputs.RobotStatus, bool)
+	ChargeLevels []int
+
+	// The charge attempts so far; only OnTick, which never runs twice at once,
+	// touches them.
+	chargedAt    int    // lowest level a charge was started at; 0 = none
+	chargeNotice string // last reason given for not starting one
 
 	mu        sync.Mutex
 	loggedSeq int // last operator command written to memory
@@ -82,6 +93,13 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 		}
 	}
 
+	if !human {
+		if c := a.chargeIfLow(ctx); c != nil {
+			a.trace(t, human, []call{*c}, "")
+			return
+		}
+	}
+
 	user := "Trigger: " + strings.Join(append([]string{t.Trigger}, t.Reasons...), ", ") + "."
 	if human {
 		user = "The operator has given a command (see operator_inbox). Carry it out now; it takes priority over everything else."
@@ -121,6 +139,62 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 		}
 	}
 	a.trace(t, human, calls, reply)
+}
+
+// rearmPct is how far above the highest level the battery must recover before
+// that level starts a charge again.
+const rearmPct = 5
+
+// chargeIfLow starts return_to_charge without asking the model, which missed a
+// LOW battery more often than not. One charge per level: a charge that failed or
+// that the operator canceled is not started again until the battery is a level
+// lower or has been charged. It returns nil when there was nothing to start.
+func (a *Agent) chargeIfLow(ctx context.Context) *call {
+	if a.Robot == nil || len(a.ChargeLevels) == 0 {
+		return nil
+	}
+	st, ok := a.Robot()
+	if !ok || st.Battery <= 0 { // 0 is also what missing telemetry reads
+		return nil
+	}
+	if st.Battery >= a.ChargeLevels[0]+rearmPct {
+		a.chargedAt = 0
+	}
+	level := inputs.BatteryLevel(st.Battery, a.ChargeLevels)
+	if level == 0 || (a.chargedAt != 0 && level >= a.chargedAt) {
+		return nil
+	}
+	if st.State == inputs.StateCharging || inputs.Locked(st.State) || st.Mode != inputs.ModeAuto {
+		return nil
+	}
+	ids, err := a.ActiveTasks(ctx)
+	if err != nil {
+		return nil // asked again on the next tick
+	}
+	for _, id := range ids {
+		if !tool.Owned(id) {
+			a.noticeCharge(fmt.Sprintf("Battery is %d%%. The robot will go to charge once task %s, which a human started, has ended.", st.Battery, id))
+			return nil
+		}
+	}
+	c := a.run(tool.WithLowBattery(ctx), "return_to_charge", "{}")
+	switch {
+	case ctx.Err() != nil: // preempted by an operator's command
+	case strings.HasPrefix(c.Result, "ERROR: "):
+		a.noticeCharge("Battery is low but the charge could not start: " + strings.TrimPrefix(c.Result, "ERROR: "))
+	default:
+		a.chargedAt, a.chargeNotice = level, ""
+		a.Inbox.Notify(fmt.Sprintf("Battery is %d%%: going to charge.", st.Battery))
+	}
+	return &c
+}
+
+// noticeCharge tells the operator once, not on every tick the reason holds.
+func (a *Agent) noticeCharge(text string) {
+	if text != a.chargeNotice {
+		a.chargeNotice = text
+		a.Inbox.Notify(text)
+	}
 }
 
 // run executes one tool call and remembers it, so the next tick's prompt

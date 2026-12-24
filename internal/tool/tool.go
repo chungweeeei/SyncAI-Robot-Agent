@@ -113,10 +113,23 @@ func (r *Registry) Call(ctx context.Context, name string, args json.RawMessage) 
 type operatorKey struct{}
 
 // WithOperator marks ctx as acting on a command a human just gave. Only such
-// a turn may touch a task a human dispatched, resume one, or start one other
-// than a charge on a low battery.
+// a turn may touch a task a human dispatched, resume one, or start one; a
+// charge on a low battery (WithLowBattery) is the exception.
 func WithOperator(ctx context.Context) context.Context {
 	return context.WithValue(ctx, operatorKey{}, true)
+}
+
+type lowBatteryKey struct{}
+
+// WithLowBattery marks ctx as the charge the agent's code starts on a low
+// battery. A turn the model decides never carries it.
+func WithLowBattery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lowBatteryKey{}, true)
+}
+
+func onLowBattery(ctx context.Context) bool {
+	v, _ := ctx.Value(lowBatteryKey{}).(bool)
+	return v
 }
 
 func FromOperator(ctx context.Context) bool {

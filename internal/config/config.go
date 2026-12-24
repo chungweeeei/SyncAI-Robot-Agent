@@ -19,6 +19,10 @@ type Config struct {
 	// Keep it true until the tool-call eval on the robot looks safe.
 	DryRun bool `json:"dry_run"`
 
+	// ChargeAtPct is the battery level (percent) at or below which the agent
+	// goes to charge on its own.
+	ChargeAtPct int `json:"charge_at_pct"`
+
 	Backend struct {
 		URL      string `json:"url"`
 		Username string `json:"username"` // empty: no login
@@ -71,6 +75,8 @@ func (c Config) Validate() error {
 		return errors.New("name is required")
 	case c.Hertz <= 0 || c.Hertz > 10:
 		return errors.New("hertz must be in (0, 10]")
+	case c.ChargeAtPct <= 10 || c.ChargeAtPct > 100:
+		return errors.New("charge_at_pct must be in (10, 100]") // 10 is CRITICAL
 	case c.SystemPromptBase == "":
 		return errors.New("system_prompt_base is required")
 	case c.LLM.Model == "":

@@ -31,9 +31,6 @@ type Deps struct {
 	// ok == false (not warmed up, or stale) blocks everything that moves the robot.
 	Robot  func() (inputs.RobotStatus, bool)
 	Notify func(message string)
-	// ChargeAtPct is the battery level (percent) at or below which the agent may
-	// go and charge without being told to.
-	ChargeAtPct int
 
 	// A cancel is only a request; the tool polls until the task is terminal so
 	// a dispatch right after it is not refused as busy.
@@ -204,6 +201,14 @@ func Builtin(d Deps) []Tool {
 			Description: "Cancel every running task that this agent dispatched (never a human's) and wait until they have stopped.",
 			Params:      obj(nil),
 			Class:       Safer,
+			// The model once called this for a low battery, which would cancel
+			// the very charge that is under way.
+			Check: func(ctx context.Context, _ json.RawMessage) error {
+				if !FromOperator(ctx) && !onLowBattery(ctx) {
+					return errors.New("no operator command is waiting")
+				}
+				return nil
+			},
 			Run: func(ctx context.Context, _ json.RawMessage) (string, error) {
 				list, err := d.BE.GetActiveTasks(ctx)
 				if err != nil {
@@ -343,7 +348,7 @@ func (d Deps) canDispatch(ctx context.Context, steps []step) error {
 		return err
 	}
 	if !FromOperator(ctx) {
-		if err := d.mayActAlone(steps); err != nil {
+		if err := mayActAlone(ctx, steps); err != nil {
 			return err
 		}
 	}
@@ -363,16 +368,13 @@ func (d Deps) canDispatch(ctx context.Context, steps []step) error {
 }
 
 // mayActAlone is policy: with no operator command waiting, the only task the
-// agent may start is a charge on a low battery. In code, not only in the
-// prompt: the model has re-run an old command it read in its memory.
-func (d Deps) mayActAlone(steps []step) error {
+// agent may start is the charge its code starts on a low battery. In code, not
+// only in the prompt: the model has re-run an old command it read in its memory.
+func mayActAlone(ctx context.Context, steps []step) error {
 	for _, s := range steps {
-		if s.Type != "CHARGE" {
-			return errors.New("no operator command is waiting; on its own the agent may only go and charge")
+		if s.Type != "CHARGE" || !onLowBattery(ctx) {
+			return errors.New("no operator command is waiting; the only task that starts by itself is the charge on a low battery")
 		}
-	}
-	if st, _ := d.Robot(); st.Battery > d.ChargeAtPct {
-		return fmt.Errorf("no operator command is waiting and the battery is %d%%, not low", st.Battery)
 	}
 	return nil
 }

@@ -77,7 +77,6 @@ func newReg(t *testing.T, be *fakeBE, robot *inputs.RobotStatus, dry bool) *Regi
 		BE:          be,
 		Robot:       func() (inputs.RobotStatus, bool) { return *robot, robot.Mode != "" },
 		Notify:      func(string) {},
-		ChargeAtPct: 20,
 		WaitTimeout: time.Second, WaitPoll: time.Millisecond,
 	})...)
 	if err != nil {
@@ -121,34 +120,33 @@ func TestDispatchGuard(t *testing.T) {
 	}
 }
 
-// Policy: with no operator command waiting, only a charge on a low battery
-// goes out, and nothing is resumed.
+// Policy: with no operator command waiting nothing starts or resumes, but the
+// charge the agent's code starts on a low battery.
 func TestActsAloneOnlyToCharge(t *testing.T) {
 	const charge = `{"type":"CHARGE","x":5,"y":6,"theta":180}`
 	const move = `{"type":"MOVE","x":1,"y":2,"theta":90}`
+	alone, low := context.Background(), WithLowBattery(context.Background())
 	cases := []struct {
 		name, tool, args string
-		battery          int
+		ctx              context.Context
 		allowed          bool
 	}{
-		{"move", "dispatch_task", `{"steps":[` + move + `]}`, 80, false},
-		{"move on a low battery", "dispatch_task", `{"steps":[` + move + `]}`, 15, false},
-		{"move then charge", "dispatch_task", `{"steps":[` + move + `,` + charge + `]}`, 15, false},
-		{"speak", "speak", `{"text":"hello"}`, 15, false},
-		{"resume own task", "resume_task", `{"id":"robot01-agent-7"}`, 80, false},
-		{"charge on a good battery", "dispatch_task", `{"steps":[` + charge + `]}`, 21, false},
-		{"charge on a low battery", "dispatch_task", `{"steps":[` + charge + `]}`, 20, true},
+		{"move", "dispatch_task", `{"steps":[` + move + `]}`, alone, false},
+		{"speak", "speak", `{"text":"hello"}`, alone, false},
+		{"resume own task", "resume_task", `{"id":"robot01-agent-7"}`, alone, false},
+		{"cancel own tasks", "cancel_own_tasks", `{}`, alone, false},
+		{"charge the model chose", "dispatch_task", `{"steps":[` + charge + `]}`, alone, false},
+		{"low battery: charge", "dispatch_task", `{"steps":[` + charge + `]}`, low, true},
+		{"low battery: cancel own tasks", "cancel_own_tasks", `{}`, low, true},
+		{"low battery: move then charge", "dispatch_task", `{"steps":[` + move + `,` + charge + `]}`, low, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			be, robot := &fakeBE{}, okRobot()
-			robot.Battery = c.battery
 			reg := newReg(t, be, &robot, false)
-			_, err := reg.Call(context.Background(), c.tool, json.RawMessage(c.args))
-			if (err == nil) != c.allowed || (len(be.posted) == 1) != c.allowed {
+			if _, err := reg.Call(c.ctx, c.tool, json.RawMessage(c.args)); (err == nil) != c.allowed || (!c.allowed && len(be.posted) != 0) {
 				t.Fatalf("alone: err=%v posted=%d, want allowed=%v", err, len(be.posted), c.allowed)
 			}
-			be.posted = nil
 			if _, err := reg.Call(WithOperator(context.Background()), c.tool, json.RawMessage(c.args)); err != nil {
 				t.Fatalf("on an operator's command: %v", err)
 			}
@@ -184,7 +182,7 @@ func TestCancelOwnership(t *testing.T) {
 
 func TestCancelOwnTasksLeavesHumanTasks(t *testing.T) {
 	be, robot := &fakeBE{active: []string{"robot01-goal-1", "robot01-agent-2"}}, okRobot()
-	if _, err := newReg(t, be, &robot, false).Call(context.Background(), "cancel_own_tasks", nil); err != nil {
+	if _, err := newReg(t, be, &robot, false).Call(WithOperator(context.Background()), "cancel_own_tasks", nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(be.canceled) != 1 || be.canceled[0] != "robot01-agent-2" {

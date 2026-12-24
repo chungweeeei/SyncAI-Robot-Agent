@@ -54,12 +54,26 @@ func TestTransitions(t *testing.T) {
 	}
 }
 
+func TestWithChargeAt(t *testing.T) {
+	for pct, want := range map[int][]int{90: {90, 30, 20, 10}, 30: {30, 20, 10}, 15: {15, 10}} {
+		cfg := DefaultRobotStateConfig().WithChargeAt(pct)
+		if !slices.Equal(cfg.BatteryThresholds, want) {
+			t.Errorf("%d: thresholds = %v, want %v", pct, cfg.BatteryThresholds, want)
+		}
+		st := okStatus()
+		st.Battery = pct
+		if got := formatRobot(st, cfg); !strings.Contains(got, "(LOW)") {
+			t.Errorf("%d: not marked LOW: %s", pct, got)
+		}
+	}
+}
+
 func TestBatteryHysteresis(t *testing.T) {
 	cfg := DefaultRobotStateConfig()
 	seq := []int{25, 21, 20, 19, 20, 19, 21, 24, 25, 19, 9, 40, 30}
 	want := []string{"", "", "battery_low_20", "", "", "", "", "", "", "battery_low_20", "battery_low_10", "", "battery_low_30"}
 
-	prev, notify := okStatus(), batteryLevel(25, cfg.BatteryThresholds)
+	prev, notify := okStatus(), BatteryLevel(25, cfg.BatteryThresholds)
 	prev.Battery = 25
 	for i, pct := range seq[1:] {
 		cur := okStatus()

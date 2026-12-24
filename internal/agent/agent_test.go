@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/inbox"
+	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/inputs"
 	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/llm"
 	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/memory"
 	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/runtime"
@@ -165,4 +166,50 @@ func TestPreemptedTurnKeepsCommandPending(t *testing.T) {
 	if len(f.box.Pending()) != 1 {
 		t.Fatal("a preempted turn must not mark the command handled")
 	}
+}
+
+// A low battery starts the charge without the model: once per level, never over
+// a human's task, and again after the robot has been charged.
+func TestChargesOnLowBattery(t *testing.T) {
+	f := newFixture(t, llm.Message{Content: "IDLE"})
+	robot := inputs.RobotStatus{Mode: inputs.ModeAuto, State: "IDLE"}
+	var active []string
+	var fail error
+	starts := 0
+	_ = f.Tools.Add(tool.Tool{Name: "return_to_charge", Run: func(context.Context, json.RawMessage) (string, error) {
+		starts++
+		return "dispatched", fail
+	}})
+	f.Robot = func() (inputs.RobotStatus, bool) { return robot, true }
+	f.ChargeLevels = []int{30, 20, 10}
+	f.ActiveTasks = func(context.Context) ([]string, error) { return active, nil }
+
+	step := func(name string, battery, want int) {
+		t.Helper()
+		robot.Battery = battery
+		f.OnTick(context.Background(), tick())
+		if starts != want {
+			t.Fatalf("%s: %d charges started, want %d", name, starts, want)
+		}
+	}
+	step("not low", 31, 0)
+	step("no telemetry", 0, 0)
+	active = []string{"robot01-goal-1"}
+	step("a human's task is running", 30, 0)
+	active, robot.State = nil, inputs.StateError
+	step("error latched", 30, 0)
+	robot.State, fail = "IDLE", errors.New("no such place")
+	step("could not start", 30, 1)
+	fail = nil
+	step("tried again, as nothing was started", 30, 2)
+	active = []string{"robot01-agent-1"}
+	step("the charge is under way", 29, 2)
+	active = nil
+	step("it failed: not again at this level", 25, 2)
+	step("a level lower", 20, 3)
+	robot.State = inputs.StateCharging
+	step("on the charger", 9, 3)
+	step("charged", 80, 3)
+	robot.State = "IDLE"
+	step("low again", 30, 4)
 }

@@ -55,8 +55,10 @@ curl localhost:8090/messages                                # what it told you
 
 - No task while the robot is ESTOP, DAMPING, not in AUTO, or its data is stale.
 - ERROR and UNINITIALIZED are released by a human; the agent has no tool for it.
-- With no operator command waiting, the agent starts nothing but a charge on a
-  low battery, and resumes nothing.
+- With no operator command waiting, the model can start and resume nothing.
+- A battery at `charge_at_pct` (`config/dog.json`) or below starts
+  `return_to_charge` in code, not by the model: once there and once more at each
+  lower level (20, 10 %), and only after a human's task has ended.
 - The agent cancels or pauses a human's task only on an operator's command.
 - Cancel and pause are never blocked by the robot's state.
 

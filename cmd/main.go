@@ -55,7 +55,7 @@ func run(configPath string, printPrompt bool, log *slog.Logger) error {
 	sensorBE := backend.NewClient(cfg.Backend.URL, time.Second).WithLogin(cfg.Backend.Username, cfg.Backend.Password)
 	toolBE := backend.NewClient(cfg.Backend.URL, 10*time.Second).WithLogin(cfg.Backend.Username, cfg.Backend.Password)
 
-	robotCfg := inputs.DefaultRobotStateConfig()
+	robotCfg := inputs.DefaultRobotStateConfig().WithChargeAt(cfg.ChargeAtPct)
 	robot := inputs.NewRobotState(sensorBE, robotCfg)
 	tasks := inputs.NewTaskStatus(sensorBE, inputs.DefaultTaskStatusConfig())
 	box := inbox.New(cfg.Inbox.Addr, cfg.Inbox.Token, log)
@@ -75,7 +75,7 @@ func run(configPath string, printPrompt bool, log *slog.Logger) error {
 
 	reg := tool.NewRegistry(cfg.DryRun)
 	if err := reg.Add(tool.Builtin(tool.Deps{
-		BE: toolBE, Robot: robot.Current, Notify: box.Notify, ChargeAtPct: robotCfg.BatteryLowPct,
+		BE: toolBE, Robot: robot.Current, Notify: box.Notify,
 		WaitTimeout: 20 * time.Second, WaitPoll: 500 * time.Millisecond,
 	})...); err != nil {
 		return err
@@ -95,6 +95,7 @@ func run(configPath string, printPrompt bool, log *slog.Logger) error {
 			Timeout: time.Duration(cfg.LLM.TimeoutSeconds * float64(time.Second)), ExtraBody: cfg.LLM.ExtraBody,
 		}),
 		Tools: reg, Inbox: box, Mem: mem, Log: log, Trace: trace, MaxRounds: 5,
+		Robot: robot.Current, ChargeLevels: robotCfg.BatteryThresholds,
 		ActiveTasks: func(ctx context.Context) ([]string, error) {
 			list, err := toolBE.GetActiveTasks(ctx)
 			ids := make([]string, 0, len(list.Tasks))
