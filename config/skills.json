@@ -1,0 +1,25 @@
+[
+  {
+    "name": "go_to_place",
+    "description": "Walk to a named place on the current map. Checks that a route exists first. Refused while another task is running: cancel that one first if the operator asked for it.",
+    "params": {
+      "type": "object",
+      "properties": { "name": { "type": "string", "description": "the place name, as list_places shows it" } },
+      "required": ["name"]
+    },
+    "steps": [
+      { "tool": "find_place", "args": { "name": "${name}" } },
+      { "tool": "preview_route", "args": { "x": "${1.x}", "y": "${1.y}", "theta": "${1.theta}", "z": "${1.z}" } },
+      { "tool": "dispatch_task", "args": { "steps": [ { "type": "MOVE", "x": "${1.x}", "y": "${1.y}", "theta": "${1.theta}", "z": "${1.z}" } ] } }
+    ]
+  },
+  {
+    "name": "return_to_charge",
+    "description": "Stop the agent's own tasks and go to the charging dock. Never stops a human's task: it is refused while one is running.",
+    "steps": [
+      { "tool": "cancel_own_tasks" },
+      { "tool": "find_place", "args": { "type": "CHARGE" } },
+      { "tool": "dispatch_task", "args": { "steps": [ { "type": "CHARGE", "x": "${2.x}", "y": "${2.y}", "theta": "${2.theta}", "z": "${2.z}" } ] } }
+    ]
+  }
+]

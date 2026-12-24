@@ -75,7 +75,7 @@ func TestBatteryHysteresis(t *testing.T) {
 
 func TestFromDTODriverSilent(t *testing.T) {
 	var d backend.RobotState
-	d.LowLevelMode.Policy, d.LowLevelMode.Motion = "PPO", "STAND" // driver 沒回報時的預設值
+	d.LowLevelMode.Policy, d.LowLevelMode.Motion = "PPO", "STAND" // defaults when the driver does not report
 	st := fromDTO(d, DefaultRobotStateConfig())
 	if st.Motion != MotionUnknown || st.MotorsSeen {
 		t.Fatalf("driver silent should give UNKNOWN motion, got %+v", st)
@@ -96,7 +96,7 @@ func TestFormatRobot(t *testing.T) {
 	}
 }
 
-// fakeBackend 是可以控制 timestamp 和狀態碼的假 backend。
+// fakeBackend is a fake backend with controllable timestamp and status code.
 type fakeBackend struct {
 	ts     atomic.Int64
 	status atomic.Int32
@@ -165,7 +165,7 @@ func TestRunLifecycle(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 讓 timestamp 持續前進，模擬 1 Hz 的 node（這裡加速）。
+	// Keep the timestamp advancing to simulate a 1 Hz node (sped up here).
 	var frozen atomic.Bool
 	go func() {
 		for ctx.Err() == nil {
@@ -178,7 +178,7 @@ func TestRunLifecycle(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx, w.wake) }()
 
-	// 暖機前：NO DATA，Current 不可用。
+	// Before warmup: NO DATA, Current unavailable.
 	if _, ok := s.Current(); ok {
 		t.Error("Current should not be ok before warmup")
 	}
@@ -187,13 +187,13 @@ func TestRunLifecycle(t *testing.T) {
 		t.Error("Current should be ok after online")
 	}
 
-	// mode 切換會喚醒。
+	// A mode switch wakes.
 	f.mode.Store("MANUAL")
 	waitFor(t, "mode_changed", func() bool { return w.count("robot_state:mode_changed") == 1 })
 	f.mode.Store("AUTO")
 	waitFor(t, "mode_changed back", func() bool { return w.count("robot_state:mode_changed") == 2 })
 
-	// node 掛掉：backend 一直回 200 但 timestamp 不動 → 過期，而且只喚醒一次。
+	// Node dies: the backend keeps returning 200 but the timestamp does not move → stale, and wakes only once.
 	frozen.Store(true)
 	waitFor(t, "stale", func() bool { return w.count("robot_state:stale") == 1 })
 	time.Sleep(3 * cfg.StaleAfter)
@@ -207,16 +207,16 @@ func TestRunLifecycle(t *testing.T) {
 		t.Errorf("render = %q, want STALE", got)
 	}
 
-	// 404 也不會讓 Run 結束。
+	// A 404 does not end Run either.
 	f.status.Store(http.StatusNotFound)
 	time.Sleep(5 * cfg.PollInterval)
 	f.status.Store(http.StatusOK)
 
-	// 恢復：重新暖機後只發 recovered，不把斷線期間的 mode 變化當成 mode_changed。
+	// Recovery: after warming up again, send only recovered; mode changes during the outage are not mode_changed.
 	f.mode.Store("MANUAL")
 	frozen.Store(false)
 	waitFor(t, "recovered", func() bool { return w.count("robot_state:recovered") == 1 })
-	if n := w.count("robot_state:mode_changed"); n != 2 { // 斷線前 MANUAL、AUTO 各一次；斷線期間的切換不算
+	if n := w.count("robot_state:mode_changed"); n != 2 { // once each for MANUAL and AUTO before the outage; switches during the outage do not count
 		t.Errorf("mode_changed = %d, want 2", n)
 	}
 
@@ -227,7 +227,7 @@ func TestRunLifecycle(t *testing.T) {
 }
 
 func TestWarmupRejectsFrozenCache(t *testing.T) {
-	// node 早就死了，backend 還在回最後一筆快取：timestamp 永遠不前進，所以不能上線。
+	// The node is long dead and the backend still returns the last cache: the timestamp never advances, so it must not go online.
 	f, client := newFakeBackend(t)
 	f.ts.Store(100)
 	cfg := DefaultRobotStateConfig()

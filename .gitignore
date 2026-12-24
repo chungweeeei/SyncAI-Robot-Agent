@@ -12,3 +12,6 @@ go.work.sum
 .vscode/
 .idea/
 .DS_Store
+
+# Agent runtime data (episodes, notes, trace)
+/memory/

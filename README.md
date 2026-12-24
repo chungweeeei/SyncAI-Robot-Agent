@@ -1,1 +1,50 @@
 # SyncAI-Robot-Agent
+
+The robot's background agent: it watches the robot and its tasks, takes text
+commands from an operator, and acts through goal-level tasks on
+[SyncAI-Robot-Backend](https://github.com/chungweeeei/SyncAI-Robot-Backend)'s
+REST API. A local model (any OpenAI-compatible server) makes the decisions;
+safety stays in the navigation stack.
+
+## Run
+
+```sh
+ollama serve &                 # or any OpenAI-compatible server
+ollama pull qwen3.5:9b         # the model tag is AGENT_LLM_MODEL
+SYNCAI_BACKEND_URL=http://<robot>:3000 \
+SYNCAI_BACKEND_USER=<user> SYNCAI_BACKEND_PASSWORD=<password> \
+make run
+```
+
+`config/dog.json` starts with `"dry_run": true`: the agent decides and logs,
+but every state-changing tool only reports what it would have done.
+
+Talk to it:
+
+```sh
+curl -X POST localhost:8090/command -d '{"text":"go to the door"}'
+curl -X POST localhost:8090/command -d '{"text":"stop"}'   # no model involved
+curl localhost:8090/messages                                # what it told you
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `internal/runtime` | The loop: a slow timer plus sensor wakes; rebuilds the prompt every tick |
+| `internal/inputs` | Sensors: `robot_state`, `task_status` |
+| `internal/inbox` | Operator commands over HTTP; a new command interrupts the running decision |
+| `internal/agent` | One decision: model, tool calls, results fed back (at most 5 rounds) |
+| `internal/tool` | Tools over the backend REST API, and the guard |
+| `internal/skill` | Skills: fixed tool sequences from `config/skills.json`, run by code |
+| `internal/memory` | `episodes.jsonl` (what happened) and `notes.json` (standing instructions) |
+| `internal/llm` | OpenAI-compatible chat client |
+
+## Rules the guard enforces
+
+- No task while the robot is ESTOP, DAMPING, not in AUTO, or its data is stale.
+- ERROR and UNINITIALIZED are released by a human; the agent has no tool for it.
+- The agent cancels, pauses or resumes a human's task only on an operator's command.
+- Cancel and pause are never blocked by the robot's state.
+
+Design notes: `proposal.md`, `docs/runtime-agent-plan.md`.

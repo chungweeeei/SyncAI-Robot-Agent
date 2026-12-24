@@ -11,32 +11,32 @@ import (
 	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/backend"
 )
 
-// RobotStateSource 是 RobotState 需要的資料來源；*backend.Client 實作了它，測試可以換成假的。
+// RobotStateSource is the data source RobotState needs; *backend.Client implements it, and tests can swap in a fake.
 type RobotStateSource interface {
 	GetRobotState(ctx context.Context) (backend.RobotState, error)
 }
 
-// RobotStateConfig 是 robot_state sensor 的設定。
+// RobotStateConfig is the configuration of the robot_state sensor.
 type RobotStateConfig struct {
-	PollInterval time.Duration // 輪詢間隔
-	StaleAfter   time.Duration // 超過這麼久沒有新資料，snapshot 就算過期
+	PollInterval time.Duration // poll interval
+	StaleAfter   time.Duration // with no new data for longer than this, the snapshot is stale
 
-	// WarmupSamples 是開始回報前，要連續收到幾筆 timestamp 有前進的資料。
-	// 用來避開兩件事：robot_state node 剛啟動時 mode 固定先報 AUTO，
-	// 以及 node 早就死掉、backend 卻還在回最後一筆快取。
+	// WarmupSamples is how many consecutive samples with an advancing timestamp are needed before reporting starts.
+	// It avoids two things: the robot_state node always reports mode AUTO right after it starts,
+	// and the node having died long ago while the backend still returns the last cached one.
 	WarmupSamples int
 
-	MotorHotC int // 馬達溫度 >= 這個值就算過熱。TODO: 確認 G23 的實際門檻
+	MotorHotC int // a motor temperature >= this value counts as overheating. TODO: confirm the actual G23 threshold
 
-	// BatteryThresholds 是電量往下跨過時要喚醒的門檻，由高到低排列。
+	// BatteryThresholds are the levels that wake the agent when the battery crosses them downward, ordered high to low.
 	BatteryThresholds []int
-	// BatteryHysteresis：電量回升到「已通知的門檻 + 這個值」以上，才重新啟用該門檻。
+	// BatteryHysteresis: a threshold is re-armed only after the battery recovers above "notified threshold + this value".
 	BatteryHysteresis int
-	BatteryLowPct     int // 文字裡標示 LOW 的電量
-	BatteryCritPct    int // 文字裡標示 CRITICAL 的電量
+	BatteryLowPct     int // battery level marked LOW in the text
+	BatteryCritPct    int // battery level marked CRITICAL in the text
 }
 
-// DefaultRobotStateConfig 回傳 Phase 1 的預設值（robot_state 以 1 Hz 發布）。
+// DefaultRobotStateConfig returns the Phase 1 defaults (robot_state publishes at 1 Hz).
 func DefaultRobotStateConfig() RobotStateConfig {
 	return RobotStateConfig{
 		PollInterval:      time.Second,
@@ -50,7 +50,7 @@ func DefaultRobotStateConfig() RobotStateConfig {
 	}
 }
 
-// 下面這些字串與 backend 回傳的值一致。
+// The strings below match the values returned by the backend.
 const (
 	ModeAuto        = "AUTO"
 	MotionEstop     = "ESTOP"
@@ -58,15 +58,25 @@ const (
 	MotionUnknown   = "UNKNOWN"
 	PolicyUnknown   = "UNKNOWN"
 	policyDefault   = "PPO"
-	movingThreshold = 0.05 // m/s，低於這個速度在文字裡就不顯示速度
+	movingThreshold = 0.05 // m/s; below this speed the text omits the speed
+
+	// Only a human can clear these two states (POST /robot/state); the agent has no tool for it.
+	StateError         = "ERROR"
+	StateUninitialized = "UNINITIALIZED"
 )
 
-// RobotStatus 是 guard 用來做決策的型別化狀態；LLM 看到的是 formatRobot 產生的文字。
+// Locked reports whether this state is waiting for a human to clear it, during which no task may be dispatched.
+func Locked(state string) bool { return state == StateError || state == StateUninitialized }
+
+// RobotStatus is the typed state guards use to make decisions; the LLM sees the text produced by formatRobot.
 type RobotStatus struct {
-	SourceTS    int64  // payload 的 timestamp（秒）
+	SourceTS    int64 // the payload's timestamp (seconds)
+	RobotID     string
+	State       string // ERROR / UNINITIALIZED / RUNNING / CHARGING / WARNING / IDLE
+	StateMsg    string // reason for ERROR, UNINITIALIZED
 	Mode        string // MAINTENANCE / MANUAL / AUTO / UNKNOWN
-	Motion      string // driver 沒回報時強制為 UNKNOWN
-	Policy      string // driver 沒回報時強制為 UNKNOWN
+	Motion      string // forced to UNKNOWN when the driver does not report
+	Policy      string // forced to UNKNOWN when the driver does not report
 	PoseValid   bool
 	X, Y        float64
 	YawDeg      float64
@@ -75,34 +85,34 @@ type RobotStatus struct {
 	Battery     int
 	RSSI        int
 	MotorCount  int
-	MotorsSeen  bool     // false = 沒有任何 motor 資料，driver_manager 可能沒在跑
-	MotorFaults []string // error != 0 的關節
-	HotMotors   []string // 溫度 >= MotorHotC 的關節
+	MotorsSeen  bool     // false = no motor data at all, driver_manager may not be running
+	MotorFaults []string // joints with error != 0
+	HotMotors   []string // joints with temperature >= MotorHotC
 }
 
-// RobotState 是 "robot_state" sensor：輪詢 backend 的 /api/v1/robot/state。
+// RobotState is the "robot_state" sensor: it polls the backend's /api/v1/robot/state.
 type RobotState struct {
 	Latest
 
 	cfg RobotStateConfig
 	src RobotStateSource
 
-	// 以下欄位只在 Run 的 goroutine 裡讀寫，不需要加鎖。
-	lastTS      int64        // 上一次看到的 payload timestamp
-	haveTS      bool         // 是否看過任何 payload
-	lastFreshAt time.Time    // 上一次 timestamp 前進的本機時間
-	warm        int          // 暖機期間已收到的新資料筆數
-	prev        *RobotStatus // 上一次回報的狀態；nil 代表還沒上線過
-	stale       bool         // 是否已經發過 stale 的 wake
-	battNotify  int          // 已通知過的最低電量門檻；0 代表沒有
+	// The fields below are read and written only in Run's goroutine, so no lock is needed.
+	lastTS      int64        // last seen payload timestamp
+	haveTS      bool         // whether any payload has been seen
+	lastFreshAt time.Time    // local time when the timestamp last advanced
+	warm        int          // number of fresh samples received during warmup
+	prev        *RobotStatus // last reported state; nil means never online yet
+	stale       bool         // whether the stale wake has already been sent
+	battNotify  int          // lowest battery threshold already notified; 0 means none
 
-	// 給 guard 讀的狀態，Run 寫、其他 goroutine 讀。
+	// State read by guards: written by Run, read by other goroutines.
 	curMu sync.RWMutex
 	cur   RobotStatus
 	curOK bool
 }
 
-// NewRobotState 建立 robot_state sensor。
+// NewRobotState creates the robot_state sensor.
 func NewRobotState(src RobotStateSource, cfg RobotStateConfig) *RobotState {
 	return &RobotState{
 		Latest: Latest{StaleAfter: cfg.StaleAfter},
@@ -111,11 +121,11 @@ func NewRobotState(src RobotStateSource, cfg RobotStateConfig) *RobotState {
 	}
 }
 
-// Name 實作 Sensor。
+// Name implements Sensor.
 func (s *RobotState) Name() string { return "robot_state" }
 
-// Current 回傳給 guard 用的最新狀態。資料還沒暖機完成或已經過期時，ok 為 false，
-// guard 應該把 ok == false 當成「擋下所有動作任務」。
+// Current returns the latest state for guards. ok is false if warmup is not complete or the data is stale;
+// a guard should treat ok == false as "block all action tasks".
 func (s *RobotState) Current() (st RobotStatus, ok bool) {
 	s.curMu.RLock()
 	st, ok = s.cur, s.curOK
@@ -126,7 +136,7 @@ func (s *RobotState) Current() (st RobotStatus, ok bool) {
 	return st, true
 }
 
-// Run 實作 Sensor。HTTP 錯誤不會讓 Run 結束，只會讓資料自然過期。
+// Run implements Sensor. HTTP errors do not end Run; they only let the data go stale.
 func (s *RobotState) Run(ctx context.Context, wake WakeFunc) error {
 	ticker := time.NewTicker(s.cfg.PollInterval)
 	defer ticker.Stop()
@@ -141,15 +151,15 @@ func (s *RobotState) Run(ctx context.Context, wake WakeFunc) error {
 	}
 }
 
-// poll 執行一次輪詢。
+// poll performs one poll.
 func (s *RobotState) poll(ctx context.Context, wake WakeFunc) {
 	now := time.Now()
 	dto, err := s.src.GetRobotState(ctx)
-	fresh := err == nil && (!s.haveTS || dto.Timestamp != s.lastTS) // 用 != 而不是 >，時鐘往回調也不會卡住
+	fresh := err == nil && (!s.haveTS || dto.Timestamp != s.lastTS) // != rather than >, so a clock set backwards does not get stuck
 
 	if !fresh {
-		// 請求失敗、404，或 timestamp 沒前進：不呼叫 Set，讓資料自然過期。
-		// 過期的那一刻主動喚醒一次，agent 才會立刻知道來源斷了。
+		// Request failed, 404, or timestamp did not advance: do not call Set, let the data go stale.
+		// Wake once at the moment it goes stale, so the agent learns right away that the source is gone.
 		if s.prev != nil && !s.stale && s.Snapshot().Stale(now) {
 			s.stale = true
 			wake("robot_state:stale")
@@ -157,7 +167,7 @@ func (s *RobotState) poll(ctx context.Context, wake WakeFunc) {
 		return
 	}
 
-	// 兩筆新資料之間隔太久（第一次啟動、斷線恢復、node 重啟），就重新暖機。
+	// Too long between two fresh samples (first start, reconnect, node restart): warm up again.
 	if !s.lastFreshAt.IsZero() && now.Sub(s.lastFreshAt) > s.cfg.StaleAfter {
 		s.warm = 0
 	}
@@ -177,11 +187,11 @@ func (s *RobotState) poll(ctx context.Context, wake WakeFunc) {
 
 	switch {
 	case s.prev == nil:
-		// 第一次上線：不比較轉變，狀態都在 Text 裡；電量門檻從目前電量開始算，不另外喚醒。
+		// First time online: no transition comparison, the state is all in Text; battery thresholds start from the current level with no extra wake.
 		s.battNotify = batteryLevel(cur.Battery, s.cfg.BatteryThresholds)
 		wake("robot_state:online")
 	case s.stale:
-		// 斷線恢復：斷線前後的差異不逐一喚醒，只發一次 recovered。
+		// Reconnected: do not wake for each difference across the outage, send a single recovered.
 		s.battNotify = batteryLevel(cur.Battery, s.cfg.BatteryThresholds)
 		s.stale = false
 		wake("robot_state:recovered")
@@ -195,10 +205,13 @@ func (s *RobotState) poll(ctx context.Context, wake WakeFunc) {
 	s.prev = &cur
 }
 
-// fromDTO 把 backend 的 JSON 轉成型別化的狀態。
+// fromDTO converts the backend's JSON into the typed state.
 func fromDTO(d backend.RobotState, cfg RobotStateConfig) RobotStatus {
 	st := RobotStatus{
 		SourceTS:   d.Timestamp,
+		RobotID:    d.RobotID,
+		State:      d.State,
+		StateMsg:   d.StateMessage,
 		Mode:       d.Mode,
 		Motion:     d.LowLevelMode.Motion,
 		Policy:     d.LowLevelMode.Policy,
@@ -214,8 +227,8 @@ func fromDTO(d backend.RobotState, cfg RobotStateConfig) RobotStatus {
 		st.X, st.Y, st.YawDeg = p.X, p.Y, p.Theta
 		st.Velocity = d.LocalizationStatus.Velocity
 	}
-	// motor_status 為空代表 driver_manager 沒在發布，此時 low_level_mode 的
-	// PPO/STAND 是預設值而不是讀值，不能當成 STAND。
+	// An empty motor_status means driver_manager is not publishing; the PPO/STAND in low_level_mode
+	// is then a default, not a reading, and must not be treated as STAND.
 	if !st.MotorsSeen {
 		st.Motion, st.Policy = MotionUnknown, PolicyUnknown
 	}
@@ -230,11 +243,21 @@ func fromDTO(d backend.RobotState, cfg RobotStateConfig) RobotStatus {
 	return st
 }
 
-// transitions 比較前後兩次狀態，回傳要喚醒的原因，以及更新後的電量通知門檻。
+// transitions compares the previous and current states and returns the wake reasons and the updated battery notification threshold.
 func transitions(prev, cur RobotStatus, battNotify int, cfg RobotStateConfig) ([]string, int) {
 	var r []string
 	if cur.Mode != prev.Mode {
 		r = append(r, "mode_changed")
+	}
+	if cur.State != prev.State {
+		switch {
+		case cur.State == StateError:
+			r = append(r, "state_error")
+		case cur.State == StateUninitialized:
+			r = append(r, "state_uninitialized")
+		case Locked(prev.State):
+			r = append(r, "state_released")
+		}
 	}
 	if cur.Motion != prev.Motion {
 		switch cur.Motion {
@@ -266,7 +289,7 @@ func transitions(prev, cur RobotStatus, battNotify int, cfg RobotStateConfig) ([
 		r = append(r, "motor_hot")
 	}
 
-	// 電量：先處理回升（hysteresis），再看有沒有往下跨過新的門檻。
+	// Battery: handle recovery first (hysteresis), then check whether a new threshold was crossed downward.
 	th := cfg.BatteryThresholds
 	for battNotify != 0 && cur.Battery >= battNotify+cfg.BatteryHysteresis {
 		battNotify = nextHigher(th, battNotify)
@@ -278,7 +301,7 @@ func transitions(prev, cur RobotStatus, battNotify int, cfg RobotStateConfig) ([
 	return r, battNotify
 }
 
-// batteryLevel 回傳 pct 已經落到的最低門檻（pct <= 門檻）；高於所有門檻時回傳 0。
+// batteryLevel returns the lowest threshold pct has reached (pct <= threshold); 0 if above all thresholds.
 func batteryLevel(pct int, thresholds []int) int {
 	lvl := 0
 	for _, t := range thresholds {
@@ -289,7 +312,7 @@ func batteryLevel(pct int, thresholds []int) int {
 	return lvl
 }
 
-// nextHigher 回傳比 t 高的下一個門檻；t 已經是最高的就回傳 0。
+// nextHigher returns the next threshold above t; 0 if t is already the highest.
 func nextHigher(thresholds []int, t int) int {
 	next := 0
 	for _, x := range thresholds {
@@ -300,7 +323,7 @@ func nextHigher(thresholds []int, t int) int {
 	return next
 }
 
-// hasNew 回報 cur 裡是否有 prev 沒有的元素。
+// hasNew reports whether cur has any element that prev does not.
 func hasNew(prev, cur []string) bool {
 	for _, c := range cur {
 		if !slices.Contains(prev, c) {
@@ -310,8 +333,8 @@ func hasNew(prev, cur []string) bool {
 	return false
 }
 
-// formatRobot 產生給 LLM 的文字。每一種異常都直接寫出「不該做什麼」。
-// 這段文字是 prompt 的一部分，所以維持英文。
+// formatRobot produces the text for the LLM. Every anomaly states directly "what not to do".
+// This text is part of the prompt, so it stays in English.
 func formatRobot(st RobotStatus, cfg RobotStateConfig) string {
 	var parts []string
 
@@ -319,6 +342,13 @@ func formatRobot(st RobotStatus, cfg RobotStateConfig) string {
 		parts = append(parts, "mode AUTO")
 	} else {
 		parts = append(parts, fmt.Sprintf("mode %s — agent must not act", st.Mode))
+	}
+
+	switch st.State {
+	case StateError:
+		parts = append(parts, fmt.Sprintf("state ERROR (%s) — locked until an operator releases it; do not issue any task, notify the operator", st.StateMsg))
+	case StateUninitialized:
+		parts = append(parts, fmt.Sprintf("state UNINITIALIZED (%s) — an operator must confirm the position first; do not issue any task", st.StateMsg))
 	}
 
 	switch st.Motion {

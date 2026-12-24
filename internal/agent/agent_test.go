@@ -1,0 +1,168 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/inbox"
+	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/llm"
+	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/memory"
+	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/runtime"
+	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/tool"
+)
+
+// scripted answers each Chat call with the next reply; the last one repeats.
+type scripted struct {
+	replies []llm.Message
+	calls   int
+	seen    [][]llm.Message
+}
+
+func (s *scripted) Chat(_ context.Context, msgs []llm.Message, _ []json.RawMessage) (llm.Message, error) {
+	s.seen = append(s.seen, msgs)
+	i := min(s.calls, len(s.replies)-1)
+	s.calls++
+	return s.replies[i], nil
+}
+
+func callMsg(name, args string) llm.Message {
+	var tc llm.ToolCall
+	tc.ID, tc.Type = "c1", "function"
+	tc.Function.Name, tc.Function.Arguments = name, args
+	return llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{tc}}
+}
+
+type fixture struct {
+	*Agent
+	llm      *scripted
+	box      *inbox.Inbox
+	canceled []string
+	trace    bytes.Buffer
+}
+
+// newFixture has one cancel_task tool that applies the real ownership rule:
+// only the agent's own tasks, unless the turn acts on an operator's command.
+func newFixture(t *testing.T, replies ...llm.Message) *fixture {
+	t.Helper()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	f := &fixture{llm: &scripted{replies: replies}, box: inbox.New("", "", log)}
+	reg := tool.NewRegistry(false)
+	_ = reg.Add(tool.Tool{
+		Name: "cancel_task", Class: tool.Safer,
+		Check: func(ctx context.Context, a json.RawMessage) error {
+			if !tool.Owned(idOf(a)) && !tool.FromOperator(ctx) {
+				return errors.New("a human's task")
+			}
+			return nil
+		},
+		Run: func(_ context.Context, a json.RawMessage) (string, error) {
+			f.canceled = append(f.canceled, idOf(a))
+			return "canceled", nil
+		},
+	})
+	mem, _ := memory.OpenLog("", 10)
+	f.Agent = &Agent{
+		LLM: f.llm, Tools: reg, Inbox: f.box, Mem: mem, Log: log, Trace: &f.trace, MaxRounds: 5,
+		ActiveTasks: func(context.Context) ([]string, error) { return []string{"robot01-goal-1"}, nil },
+	}
+	return f
+}
+
+func idOf(a json.RawMessage) string {
+	var v struct{ ID string }
+	_ = json.Unmarshal(a, &v)
+	return v.ID
+}
+
+func say(t *testing.T, box *inbox.Inbox, text string) {
+	t.Helper()
+	req, _ := json.Marshal(map[string]string{"text": text})
+	rec := httptest.NewRecorder()
+	box.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/command", bytes.NewReader(req)))
+	if rec.Code != 202 {
+		t.Fatalf("POST /command = %d", rec.Code)
+	}
+}
+
+func tick() runtime.Tick { return runtime.Tick{N: 1, Trigger: "wake", Prompt: "PROMPT"} }
+
+func TestIdleTickCallsNoTool(t *testing.T) {
+	f := newFixture(t, llm.Message{Role: "assistant", Content: "IDLE"})
+	f.OnTick(context.Background(), tick())
+	if f.llm.calls != 1 || len(f.canceled) != 0 {
+		t.Fatalf("calls=%d canceled=%v", f.llm.calls, f.canceled)
+	}
+	if !strings.Contains(f.trace.String(), `"prompt":"PROMPT"`) {
+		t.Fatalf("trace = %s", f.trace.String())
+	}
+}
+
+// A model that keeps calling tools is stopped after MaxRounds.
+func TestToolLoopStopsAtMaxRounds(t *testing.T) {
+	f := newFixture(t, callMsg("cancel_task", `{"id":"robot01-agent-1"}`))
+	f.OnTick(context.Background(), tick())
+	if f.llm.calls != 5 || len(f.canceled) != 5 {
+		t.Fatalf("llm calls=%d tool runs=%d, want 5 and 5", f.llm.calls, len(f.canceled))
+	}
+	// The tool result is fed back to the model.
+	last := f.llm.seen[1]
+	if got := last[len(last)-1]; got.Role != "tool" || got.Content != "canceled" || got.ToolCallID != "c1" {
+		t.Fatalf("tool message = %+v", got)
+	}
+}
+
+// "stop" never reaches the model, cancels a human's task, and is consumed.
+func TestStopFastPath(t *testing.T) {
+	for _, word := range []string{"stop", " Stop! ", "停止", "取消"} {
+		f := newFixture(t, llm.Message{Content: "IDLE"})
+		say(t, f.box, word)
+		f.OnTick(context.Background(), tick())
+		if f.llm.calls != 0 || len(f.canceled) != 1 || f.canceled[0] != "robot01-goal-1" || len(f.box.Pending()) != 0 {
+			t.Fatalf("%q: llm calls=%d canceled=%v pending=%d", word, f.llm.calls, f.canceled, len(f.box.Pending()))
+		}
+	}
+	if fastVerb("stop by the kitchen") != "" || fastVerb("go to the door") != "" {
+		t.Fatal("only an exact stop word takes the fast path")
+	}
+}
+
+// Policy 3: the same model output cancels a human's task only on a turn that
+// acts on an operator's command.
+func TestOnlyOperatorTurnTouchesHumanTask(t *testing.T) {
+	reply := []llm.Message{callMsg("cancel_task", `{"id":"robot01-goal-1"}`), {Content: "done"}}
+
+	auto := newFixture(t, reply...)
+	auto.OnTick(context.Background(), tick())
+	if len(auto.canceled) != 0 {
+		t.Fatalf("autonomous turn canceled a human's task: %v", auto.canceled)
+	}
+	if msgs := auto.llm.seen[1]; !strings.HasPrefix(msgs[len(msgs)-1].Content, "ERROR: refused") {
+		t.Fatalf("the refusal must go back to the model, got %q", msgs[len(msgs)-1].Content)
+	}
+
+	human := newFixture(t, reply...)
+	say(t, human.box, "cancel the patrol and come back")
+	human.OnTick(context.Background(), tick())
+	if len(human.canceled) != 1 || len(human.box.Pending()) != 0 {
+		t.Fatalf("operator turn: canceled=%v pending=%d", human.canceled, len(human.box.Pending()))
+	}
+}
+
+// A turn that is preempted leaves the command pending for the next tick.
+func TestPreemptedTurnKeepsCommandPending(t *testing.T) {
+	f := newFixture(t, callMsg("cancel_task", `{"id":"robot01-agent-1"}`))
+	say(t, f.box, "go to the door")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f.OnTick(ctx, tick())
+	if len(f.box.Pending()) != 1 {
+		t.Fatal("a preempted turn must not mark the command handled")
+	}
+}

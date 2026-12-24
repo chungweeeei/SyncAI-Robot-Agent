@@ -1,4 +1,4 @@
-// Package inputs 定義 agent 如何觀察機器人與周遭環境。
+// Package inputs defines how the agent observes the robot and its surroundings.
 package inputs
 
 import (
@@ -8,44 +8,44 @@ import (
 	"time"
 )
 
-// WakeFunc 請 runtime 盡快執行一次 tick。
-// reason 會寫進 trace（例如 "robot_state:estop"、"task_status:task_failed"）。
-// 呼叫它永遠不會阻塞，可以從任何 goroutine 呼叫；
-// tick 執行期間進來的多次喚醒，會合併成一次。
+// WakeFunc asks the runtime to run a tick as soon as possible.
+// reason is written to the trace (e.g. "robot_state:estop", "task_status:task_failed").
+// Calling it never blocks, and it can be called from any goroutine;
+// multiple wakes that arrive while a tick is running are merged into one.
 type WakeFunc func(reason string)
 
-// Sensor 負責觀察機器人或環境的某一個面向，
-// 並把最新狀態整理成一小段 LLM 讀得懂的文字。
+// Sensor observes one aspect of the robot or the environment
+// and condenses the latest state into a short piece of text the LLM can read.
 //
-// 推送型來源（ROS topic、WebSocket）和輪詢型來源（REST）從外面看起來一樣：
-// 都是一個 Run 迴圈，持續讓 snapshot 保持在最新狀態。
-// guard 需要檢查的 sensor，會在自己的具體型別上另外提供型別化的 getter；
-// guard 絕對不可以去解析 Snapshot 的文字。
+// Push sources (ROS topic, WebSocket) and polling sources (REST) look the same from outside:
+// both are a Run loop that keeps the snapshot up to date.
+// A sensor that a guard needs to check also provides a typed getter on its concrete type;
+// a guard must never parse the Snapshot text.
 type Sensor interface {
-	// Name 是這個 sensor 在 prompt 和 trace 裡的識別名稱，例如 "robot_state"。
+	// Name identifies this sensor in the prompt and the trace, e.g. "robot_state".
 	Name() string
 
-	// Run 持續更新 snapshot，直到 ctx 被取消為止。
-	// 回傳 error 時，runtime 會以 backoff 的方式重新啟動它。
+	// Run keeps updating the snapshot until ctx is canceled.
+	// If it returns an error, the runtime restarts it with backoff.
 	Run(ctx context.Context, wake WakeFunc) error
 
-	// Snapshot 回傳最新狀態。它必須是並發安全的，
-	// 並且不能阻塞。
+	// Snapshot returns the latest state. It must be safe for concurrent use
+	// and must not block.
 	Snapshot() Snapshot
 }
 
-// Snapshot 是 sensor 回報的最新狀態。
+// Snapshot is the latest state reported by a sensor.
 type Snapshot struct {
-	// Text 是用於 prompt 的一到兩行文字；空字串表示沒有要回報的內容。
-	// 欄位層級的警告（例如 "driver not responding"）也放在這裡。
+	// Text is one or two lines for the prompt; an empty string means there is nothing to report.
+	// Field-level warnings (e.g. "driver not responding") also go here.
 	Text string
 
-	// UpdatedAt 是這個 process 最後一次收到來源更新的時間，而不是來源自己的時間戳
-	// （例如 RobotState 的時間戳是另一個時鐘的整秒）。
+	// UpdatedAt is when this process last received an update from the source, not the source's own timestamp
+	// (e.g. the RobotState timestamp is whole seconds on a different clock).
 	UpdatedAt time.Time
 
-	// StaleAfter 是來源可以保持沉默的最長時間，超過這個時間整個 snapshot 就不可靠。
-	// 設為零表示永遠不會過期。
+	// StaleAfter is the longest the source may stay silent before the whole snapshot is unreliable.
+	// Zero means it never goes stale.
 	StaleAfter time.Duration
 }
 
@@ -56,8 +56,8 @@ func (s Snapshot) Stale(now time.Time) bool {
 	return s.UpdatedAt.IsZero() || now.Sub(s.UpdatedAt) > s.StaleAfter
 }
 
-// Render 將 snapshot 格式化成以 sensor 名稱為前綴的 prompt 行。
-// 當沒有要回報的內容時，回傳 ""。
+// Render formats the snapshot as a prompt line prefixed with the sensor name.
+// It returns "" when there is nothing to report.
 func (s Snapshot) Render(name string, now time.Time) string {
 	switch {
 	case s.Stale(now) && s.UpdatedAt.IsZero():
@@ -72,8 +72,8 @@ func (s Snapshot) Render(name string, now time.Time) string {
 	}
 }
 
-// Latest 是一個並發安全的 sensor snapshot 容器。
-// 將它嵌入到 sensor 中以取得 Snapshot()；在 Run 中呼叫 Set。
+// Latest is a concurrency-safe container for a sensor snapshot.
+// Embed it in a sensor to get Snapshot(); call Set in Run.
 type Latest struct {
 	StaleAfter time.Duration // set once before Run starts
 
@@ -82,14 +82,14 @@ type Latest struct {
 	at   time.Time
 }
 
-// Set 記錄新的狀態文字，並將來源的最後更新時間設為現在。
+// Set records the new state text and sets the source's last update time to now.
 func (l *Latest) Set(text string) {
 	l.mu.Lock()
 	l.text, l.at = text, time.Now()
 	l.mu.Unlock()
 }
 
-// Snapshot 回傳最新狀態。
+// Snapshot returns the latest state.
 func (l *Latest) Snapshot() Snapshot {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
