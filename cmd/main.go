@@ -96,6 +96,7 @@ func run(configPath string, printPrompt bool, log *slog.Logger) error {
 		}),
 		Tools: reg, Inbox: box, Mem: mem, Log: log, Trace: trace, MaxRounds: 5,
 		Robot: robot.Current, ChargeLevels: robotCfg.BatteryThresholds,
+		Standing: notes.Any,
 		ActiveTasks: func(ctx context.Context) ([]string, error) {
 			list, err := toolBE.GetActiveTasks(ctx)
 			ids := make([]string, 0, len(list.Tasks))

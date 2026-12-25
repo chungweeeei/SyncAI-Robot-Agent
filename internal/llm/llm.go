@@ -21,6 +21,9 @@ type Message struct {
 	Content    string     `json:"content"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
+
+	// Cut marks a reply the server ended at max_tokens: what is there is half a thought.
+	Cut bool `json:"-"`
 }
 
 // ToolCall is a function call the model asked for.
@@ -93,7 +96,8 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, tools []json.RawMessa
 	}
 	var out struct {
 		Choices []struct {
-			Message Message `json:"message"`
+			Message      Message `json:"message"`
+			FinishReason string  `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -102,5 +106,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, tools []json.RawMessa
 	if len(out.Choices) == 0 {
 		return Message{}, fmt.Errorf("llm: response has no choices")
 	}
-	return out.Choices[0].Message, nil
+	msg := out.Choices[0].Message
+	msg.Cut = out.Choices[0].FinishReason == "length"
+	return msg, nil
 }

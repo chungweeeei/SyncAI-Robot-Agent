@@ -72,6 +72,7 @@ func newFixture(t *testing.T, replies ...llm.Message) *fixture {
 	f.Agent = &Agent{
 		LLM: f.llm, Tools: reg, Inbox: f.box, Mem: mem, Log: log, Trace: &f.trace, MaxRounds: 5,
 		ActiveTasks: func(context.Context) ([]string, error) { return []string{"robot01-goal-1"}, nil },
+		Standing:    func() bool { return false },
 	}
 	return f
 }
@@ -272,5 +273,155 @@ func TestUnspokenLeavesTheModelsOwnAnswerAlone(t *testing.T) {
 	// A skill's result is a line per step; the last is how it ended.
 	if got := unspoken([]call{{Name: "go_to_place", Result: "step 1: found\nstep 2: dispatched robot01-agent-7\n"}}); got != "go_to_place: step 2: dispatched robot01-agent-7" {
 		t.Fatalf("unspoken = %q", got)
+	}
+}
+
+// An operator's turn ends by rule once it is answered or carried out, and the
+// text beside that tool call, the model's notes, is not shown as the answer.
+func TestOperatorTurnEndsOnceSettled(t *testing.T) {
+	noted := func(name, args string) llm.Message {
+		m := callMsg(name, args)
+		m.Content = "my notes"
+		return m
+	}
+	for name, tc := range map[string]struct {
+		first llm.Message
+		calls int
+		want  string
+	}{
+		"changed something": {noted("cancel_task", `{"id":"robot01-goal-1"}`), 1, "cancel_task: canceled"},
+		"answered":          {noted("notify_operator", `{"message":"89%"}`), 1, "89%"},
+		"only looked":       {noted("look", `{}`), 2, "look: seen"},
+		"the call failed":   {noted("nope", `{}`), 2, `nope: ERROR: unknown tool "nope"`},
+	} {
+		f := newFixture(t, tc.first, llm.Message{Role: "assistant", Content: "IDLE"})
+		_ = f.Tools.Add(
+			tool.Tool{Name: "look", Run: func(context.Context, json.RawMessage) (string, error) { return "seen", nil }},
+			tool.Tool{Name: "notify_operator", Run: func(_ context.Context, a json.RawMessage) (string, error) {
+				var v struct{ Message string }
+				_ = json.Unmarshal(a, &v)
+				f.box.Notify(v.Message)
+				return "operator notified", nil
+			}},
+		)
+		say(t, f.box, "do the thing")
+		f.OnTick(context.Background(), tick())
+		if got := agentLines(t, f.box); f.llm.calls != tc.calls || len(got) != 1 || got[0] != tc.want {
+			t.Errorf("%s: %d model calls, the agent said %q; want %d and one line %q", name, f.llm.calls, got, tc.calls, tc.want)
+		}
+	}
+}
+
+func TestSentWordsAMove(t *testing.T) {
+	c := call{Name: "go_to_place", Args: `{"name":"H"}`,
+		Result: "step 2 (preview_route): {\"reachable\":true,\"length_m\":30.9}\nstep 3 (dispatch_task): dispatched\n"}
+	if got := unspoken([]call{c}); got != "Going to H (30.9 m)." {
+		t.Errorf("unspoken = %q", got)
+	}
+	c.Result = "step 3 (dispatch_task): " + tool.DryRunResult
+	if got := unspoken([]call{c}); got != "Dry run: would go to H; nothing was sent." {
+		t.Errorf("dry run: unspoken = %q", got)
+	}
+	c.Result = "ERROR: skill go_to_place stopped at step 1/3 (find_place)"
+	if got := unspoken([]call{c}); got != "go_to_place: "+c.Result {
+		t.Errorf("a failed move must keep its error, got %q", got)
+	}
+	if got := unspoken([]call{{Name: "return_to_charge", Result: "step 4 (dispatch_task): dispatched"}}); got != "Going to the charger." {
+		t.Errorf("charge: unspoken = %q", got)
+	}
+}
+
+// A command that is exactly "go to <a place the map has>" or "go charge" runs
+// its skill without the model; anything else, a question or an unknown place
+// included, is the model's to decide.
+func TestMoveFastPath(t *testing.T) {
+	var active []string
+	standing := false
+	run := func(texts ...string) (went []string, llmCalls int, said []string) {
+		f := newFixture(t, llm.Message{Role: "assistant", Content: "IDLE"})
+		f.ActiveTasks = func(context.Context) ([]string, error) { return active, nil }
+		f.Standing = func() bool { return standing }
+		_ = f.Tools.Add(
+			tool.Tool{Name: "find_place", Run: func(_ context.Context, a json.RawMessage) (string, error) {
+				var v struct{ Name string }
+				if _ = json.Unmarshal(a, &v); v.Name != "A" && v.Name != "2F-lab" {
+					return "", errors.New("no such place")
+				}
+				return `{"name":"` + v.Name + `"}`, nil
+			}},
+			tool.Tool{Name: "go_to_place", Class: tool.Moves, Run: func(_ context.Context, a json.RawMessage) (string, error) {
+				var v struct{ Name string }
+				_ = json.Unmarshal(a, &v)
+				went = append(went, v.Name)
+				return "step 3 (dispatch_task): dispatched", nil
+			}},
+			tool.Tool{Name: "return_to_charge", Class: tool.Moves, Run: func(context.Context, json.RawMessage) (string, error) {
+				went = append(went, "charger")
+				return "step 4 (dispatch_task): dispatched", nil
+			}},
+		)
+		for _, text := range texts {
+			say(t, f.box, text)
+		}
+		f.OnTick(context.Background(), tick())
+		return went, f.llm.calls, agentLines(t, f.box)
+	}
+	for text, place := range map[string]string{
+		"go to A": "A", " Go to A. ": "A", "please go back to A": "A", "go to 2F-lab": "2F-lab",
+		"去 A 點": "A", "到 A 點去": "A", "回到 A 點": "A", "去A": "A",
+		"go back to the charger": "charger", "回去充電": "charger",
+	} {
+		went, llmCalls, said := run(text)
+		if llmCalls != 0 || len(went) != 1 || went[0] != place || len(said) != 1 || !strings.HasPrefix(said[0], "Going to ") {
+			t.Errorf("%q: went %v after %d model calls, said %q; want %s and no model call", text, went, llmCalls, said, place)
+		}
+	}
+	for _, text := range []string{
+		"don't go to A", "go to A?", "can you go to A?", "go to A and then B", "go to the kitchen",
+		"where is A?", "不要去 A 點", "去 A 點嗎？", "去廚房",
+	} {
+		if went, llmCalls, _ := run(text); llmCalls != 1 || len(went) != 0 {
+			t.Errorf("%q: went %v after %d model calls; want the model to decide", text, went, llmCalls)
+		}
+	}
+	// Two commands waiting: the last one alone must not decide.
+	if went, llmCalls, _ := run("where is the robot?", "go to A"); llmCalls != 1 || len(went) != 0 {
+		t.Errorf("two commands: went %v after %d model calls", went, llmCalls)
+	}
+	// A task is running, or the operator left standing instructions: the model's call.
+	for _, busy := range []bool{true, false} {
+		active, standing = nil, !busy
+		if busy {
+			active = []string{"robot01-goal-1"}
+		}
+		for _, text := range []string{"go to A", "回去充電"} {
+			if went, llmCalls, _ := run(text); llmCalls != 1 || len(went) != 0 {
+				t.Errorf("%q (task running %v, standing %v): went %v after %d model calls", text, busy, standing, went, llmCalls)
+			}
+		}
+	}
+}
+
+// A reply the server cut at max_tokens is not shown and not acted on.
+func TestCutReplyIsNotAnAnswer(t *testing.T) {
+	cut := callMsg("cancel_task", `{"id":"robot01-goal-1"}`)
+	cut.Content, cut.Cut = "Wait, let me re-read the observations. Hmm", true
+	f := newFixture(t, cut)
+	say(t, f.box, "what did I just ask you to do?")
+	f.OnTick(context.Background(), tick())
+	if got := agentLines(t, f.box); f.llm.calls != 1 || len(f.canceled) != 0 || len(got) != 1 || !strings.HasPrefix(got[0], "I could not settle") {
+		t.Fatalf("%d model calls, canceled %v, said %q", f.llm.calls, f.canceled, got)
+	}
+}
+
+// The model is handed the newest command itself, quoted in its instruction.
+func TestInstructionQuotesTheNewestCommand(t *testing.T) {
+	f := newFixture(t, llm.Message{Role: "assistant", Content: "IDLE"})
+	say(t, f.box, "where is the robot?")
+	say(t, f.box, "機器人現在在哪裡？")
+	f.OnTick(context.Background(), tick())
+	user := f.llm.seen[0][1].Content
+	if !strings.Contains(user, `"機器人現在在哪裡？"`) || strings.Contains(user, "where is the robot?") {
+		t.Fatalf("instruction = %q", user)
 	}
 }

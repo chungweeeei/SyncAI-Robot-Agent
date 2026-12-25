@@ -34,7 +34,8 @@ Talk to it:
 
 ```sh
 curl -X POST localhost:8090/command -d '{"text":"go to the door"}'
-curl -X POST localhost:8090/command -d '{"text":"stop"}'   # no model involved
+curl -X POST localhost:8090/command -d '{"text":"stop"}'      # no model involved
+curl -X POST localhost:8090/command -d '{"text":"go to A"}'   # a place the map has: no model either
 curl localhost:8090/messages                                # what it told you
 curl 'localhost:8090/conversation?after=0'                  # both sides, for a console
 ```
@@ -46,6 +47,32 @@ the caller has, so a poll gets only what is new. `busy` is true while a command
 waits for the agent. The last 200 lines are kept, in memory only: a restart
 starts an empty conversation.
 
+## Reply time
+
+A reply costs one model call per round: the prompt is read again, then every
+token is written at the model's pace. These rules keep that down. They are in
+code (`internal/agent`), not in the prompt, so they hold whatever the model:
+
+- A command that is exactly a stop word, exactly "go to <a place the map has>"
+  ("去 A 點", "回到 A 點") or exactly a charge sentence ("go back to the
+  charger", "回去充電") runs its tool or skill without the model (`fastVerb`,
+  `fastMove`). Anything else is the model's: a question, "don't go to A", a
+  place the map does not have, two commands waiting, a robot already on a task,
+  any command while a standing instruction exists.
+- An operator's turn ends once `notify_operator` or a state-changing tool has
+  worked; the model is not asked again. A move it did not announce is answered
+  with a fixed line ("Going to H (30.9 m).").
+- `llm.extra_body.max_tokens` (`config/dog.json`) bounds one reply. A reply
+  cut there is answered "I could not settle on an answer to that...", never
+  shown half-written and never acted on.
+- The instruction quotes the operator's newest message. With the message only
+  listed in `operator_inbox`, the model took the last operator line of its
+  memory for the newest one and carried that command out a second time.
+
+A line "reply with the tool call alone, no reasoning" halves what the model
+writes and was tried: it then invents coordinates and sends the robot to the
+wrong place. Leave the model its notes.
+
 ## Layout
 
 | Path | What |
@@ -53,7 +80,7 @@ starts an empty conversation.
 | `internal/runtime` | The loop: a slow timer plus sensor wakes; rebuilds the prompt every tick |
 | `internal/inputs` | Sensors: `robot_state`, `task_status` |
 | `internal/inbox` | Operator commands over HTTP; a new command interrupts the running decision. Keeps the conversation a console reads |
-| `internal/agent` | One decision: model, tool calls, results fed back (at most 5 rounds) |
+| `internal/agent` | One decision: model, tool calls, results fed back (at most 5 rounds); the rules that end a turn or skip the model |
 | `internal/tool` | Tools over the backend REST API, and the guard |
 | `internal/skill` | Skills: fixed tool sequences from `config/skills.json`, run by code |
 | `internal/memory` | `episodes.jsonl` (what happened) and `notes.json` (standing instructions) |

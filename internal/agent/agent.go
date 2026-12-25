@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -27,8 +28,10 @@ type Agent struct {
 	Mem   *memory.Log
 	Log   *slog.Logger
 
-	// ActiveTasks lists the ids of the running tasks; the stop fast path uses it.
+	// ActiveTasks lists the ids of the running tasks; the fast paths use it.
 	ActiveTasks func(ctx context.Context) ([]string, error)
+	// Standing reports whether the operator has left standing instructions.
+	Standing func() bool
 
 	// Trace gets one JSON line per tick: the prompt and what was decided.
 	// It is the raw material for the tool-call eval set. May be nil.
@@ -64,6 +67,7 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 	human := len(cmds) > 0
 	var calls []call
 	reply := ""
+	settled := false
 
 	for _, r := range t.Reasons {
 		if r != inbox.WakeReason {
@@ -91,6 +95,15 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 			a.trace(t, human, calls, "")
 			return
 		}
+		// One command only: with two waiting, the model has to weigh both.
+		if len(cmds) == 1 {
+			if c := a.fastMove(ctx, last.Text); c != nil {
+				a.Inbox.Notify(unspoken([]call{*c}))
+				a.Inbox.Done(last.Seq)
+				a.trace(t, human, []call{*c}, "")
+				return
+			}
+		}
 	}
 
 	if !human {
@@ -102,7 +115,10 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 
 	user := "Trigger: " + strings.Join(append([]string{t.Trigger}, t.Reasons...), ", ") + "."
 	if human {
-		user = "The operator has sent a message (see operator_inbox). First decide what it is. A question or a remark: answer it with notify_operator, and call no tool that starts, pauses, resumes or cancels a task. A request to do something: do exactly that, now. Act only on this newest message: earlier operator messages in memory are already handled."
+		// The message is quoted here, not only listed in operator_inbox: the
+		// model has taken the last operator line of its memory for the newest
+		// one and carried that out a second time.
+		user = fmt.Sprintf("The operator has just sent this message: %q. First decide what it is. A question or a remark: answer it with notify_operator, and call no tool that starts, pauses, resumes or cancels a task. A request to do something: do exactly that, now. Act only on this message: the operator messages in memory are earlier ones and already handled.", cmds[len(cmds)-1].Text)
 	}
 	msgs := []llm.Message{{Role: "system", Content: t.Prompt}, {Role: "user", Content: user}}
 
@@ -115,6 +131,11 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 			return
 		}
 		reply = strings.TrimSpace(resp.Content)
+		if resp.Cut {
+			// The model talked itself past max_tokens: half a thought is not an answer.
+			reply = "I could not settle on an answer to that. Please say it another way."
+			break
+		}
 		if len(resp.ToolCalls) == 0 {
 			break
 		}
@@ -125,10 +146,14 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 			c := a.run(ctx, tc.Function.Name, tc.Function.Arguments)
 			calls = append(calls, c)
 			msgs = append(msgs, llm.Message{Role: "tool", ToolCallID: tc.ID, Content: c.Result})
+			settled = settled || a.settles(c)
 		}
 		if ctx.Err() != nil {
 			a.trace(t, human, calls, "")
 			return // preempted: the pending commands stay pending
+		}
+		if human && settled {
+			break // the command is answered or carried out: asking again only costs seconds
 		}
 	}
 
@@ -137,7 +162,8 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 		// Every command gets an answer: the console shows the conversation, and
 		// a line met with silence reads as a command that was lost.
 		answer := reply
-		if answer == "" || strings.EqualFold(answer, "IDLE") {
+		// A settled turn's text came with its tool call: the model's notes, not an answer.
+		if settled || answer == "" || strings.EqualFold(answer, "IDLE") {
 			answer = unspoken(calls)
 		}
 		if answer != "" {
@@ -145,6 +171,17 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 		}
 	}
 	a.trace(t, human, calls, reply)
+}
+
+// settles reports whether a call ends an operator's turn: the operator has been
+// answered, or something on the robot was changed. A refused or failed call
+// does not, so the model can still say why.
+func (a *Agent) settles(c call) bool {
+	if strings.HasPrefix(c.Result, "ERROR: ") {
+		return false
+	}
+	t, ok := a.Tools.Get(c.Name)
+	return c.Name == "notify_operator" || (ok && t.Class != tool.ReadOnly)
 }
 
 // unspoken answers a command the model acted on and then said nothing about:
@@ -160,9 +197,37 @@ func unspoken(calls []call) string {
 		}
 	}
 	last := calls[len(calls)-1]
+	if s := sent(last); s != "" {
+		return s
+	}
 	// A skill's result is a line per step; the last one is how it ended.
 	lines := strings.Split(strings.TrimSpace(last.Result), "\n")
 	return last.Name + ": " + lines[len(lines)-1]
+}
+
+var routeRe = regexp.MustCompile(`"length_m":([0-9.]+)`)
+
+// sent words a skill that sent the robot somewhere; "" for any other call.
+func sent(c call) string {
+	var to string
+	switch c.Name {
+	case "go_to_place":
+		var args struct{ Name string }
+		_ = json.Unmarshal([]byte(c.Args), &args)
+		to = args.Name
+	case "return_to_charge":
+		to = "the charger"
+	}
+	if to == "" || strings.HasPrefix(c.Result, "ERROR: ") {
+		return ""
+	}
+	if m := routeRe.FindStringSubmatch(c.Result); m != nil {
+		to += " (" + m[1] + " m)"
+	}
+	if strings.Contains(c.Result, tool.DryRunResult) {
+		return "Dry run: would go to " + to + "; nothing was sent."
+	}
+	return "Going to " + to + "."
 }
 
 // rearmPct is how far above the highest level the battery must recover before
@@ -264,6 +329,46 @@ func fastVerb(text string) string {
 		return "pause"
 	}
 	return ""
+}
+
+// moveRes capture the place of a command that is exactly "go to <place>".
+// Anchored at both ends: "don't go to A" and "go to A?" go to the model.
+var moveRes = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)^(?:please )?(?:go|move|walk|head)(?: back)? to (?:place |point )?(.+)$`),
+	regexp.MustCompile(`^請?(?:回到|前往|去|到)\s*(.+?)\s*點?去?$`),
+}
+
+// fastMove runs go_to_place or return_to_charge for a command that is exactly
+// that and nothing else, without asking the model; nil when the model must
+// decide. The skill is guarded like the model's own call. A place the map does
+// not have also goes to the model, which tells the operator what exists.
+func (a *Agent) fastMove(ctx context.Context, text string) *call {
+	text = strings.Trim(strings.TrimSpace(text), ".!。！")
+	skill, args := "", "{}"
+	switch strings.ToLower(text) {
+	case "go charge", "go to the charger", "go back to the charger", "return to the charger", "去充電", "回去充電":
+		skill = "return_to_charge"
+	default:
+		for _, re := range moveRes {
+			if m := re.FindStringSubmatch(text); m != nil {
+				b, _ := json.Marshal(map[string]string{"name": m[1]})
+				if _, err := a.Tools.Call(ctx, "find_place", b); err == nil {
+					skill, args = "go_to_place", string(b)
+				}
+				break
+			}
+		}
+	}
+	// Standing instructions steer every decision, and a task already running
+	// may have to end first: both are judgements.
+	if skill == "" || a.Standing() {
+		return nil
+	}
+	if ids, err := a.ActiveTasks(ctx); err != nil || len(ids) > 0 {
+		return nil
+	}
+	c := a.run(ctx, skill, args)
+	return &c
 }
 
 func (a *Agent) remember(kind, text string) {

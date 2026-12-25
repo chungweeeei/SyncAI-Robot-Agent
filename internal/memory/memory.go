@@ -161,6 +161,13 @@ func (n *Notes) save() error {
 
 func (n *Notes) Name() string { return "standing_instructions" }
 
+// Any reports whether the operator has left a standing instruction.
+func (n *Notes) Any() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.notes) > 0
+}
+
 func (n *Notes) Run(ctx context.Context, _ inputs.WakeFunc) error {
 	<-ctx.Done()
 	return ctx.Err()
