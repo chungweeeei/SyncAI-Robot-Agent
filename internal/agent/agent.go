@@ -102,7 +102,7 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 
 	user := "Trigger: " + strings.Join(append([]string{t.Trigger}, t.Reasons...), ", ") + "."
 	if human {
-		user = "The operator has given a command (see operator_inbox). Carry it out now; it takes priority over everything else."
+		user = "The operator has sent a message (see operator_inbox). First decide what it is. A question or a remark: answer it with notify_operator, and call no tool that starts, pauses, resumes or cancels a task. A request to do something: do exactly that, now. Act only on this newest message: earlier operator messages in memory are already handled."
 	}
 	msgs := []llm.Message{{Role: "system", Content: t.Prompt}, {Role: "user", Content: user}}
 

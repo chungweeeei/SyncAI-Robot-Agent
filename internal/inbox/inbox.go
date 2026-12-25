@@ -266,7 +266,7 @@ func (in *Inbox) Snapshot() inputs.Snapshot {
 	}
 	now := time.Now()
 	var b strings.Builder
-	b.WriteString("the operator is waiting for you to act on:")
+	b.WriteString("the operator's newest message, waiting for your answer or action:")
 	for _, c := range in.pending {
 		// %q keeps the operator's words inside quotes so they read as data.
 		fmt.Fprintf(&b, "\n  - (%ds ago) %q", int(now.Sub(c.At).Seconds()), c.Text)
