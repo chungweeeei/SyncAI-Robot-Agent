@@ -36,7 +36,15 @@ Talk to it:
 curl -X POST localhost:8090/command -d '{"text":"go to the door"}'
 curl -X POST localhost:8090/command -d '{"text":"stop"}'   # no model involved
 curl localhost:8090/messages                                # what it told you
+curl 'localhost:8090/conversation?after=0'                  # both sides, for a console
 ```
+
+`/conversation` is what the operator console reads (through `syncai_backend`,
+never straight from a browser): `{"entries": [{"id", "role", "text", "at"}],
+"busy", "dry_run"}`. `role` is `operator` or `agent`; `after` is the last `id`
+the caller has, so a poll gets only what is new. `busy` is true while a command
+waits for the agent. The last 200 lines are kept, in memory only: a restart
+starts an empty conversation.
 
 ## Layout
 
@@ -44,7 +52,7 @@ curl localhost:8090/messages                                # what it told you
 |---|---|
 | `internal/runtime` | The loop: a slow timer plus sensor wakes; rebuilds the prompt every tick |
 | `internal/inputs` | Sensors: `robot_state`, `task_status` |
-| `internal/inbox` | Operator commands over HTTP; a new command interrupts the running decision |
+| `internal/inbox` | Operator commands over HTTP; a new command interrupts the running decision. Keeps the conversation a console reads |
 | `internal/agent` | One decision: model, tool calls, results fed back (at most 5 rounds) |
 | `internal/tool` | Tools over the backend REST API, and the guard |
 | `internal/skill` | Skills: fixed tool sequences from `config/skills.json`, run by code |

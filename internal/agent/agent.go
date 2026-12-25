@@ -134,11 +134,35 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 
 	if human {
 		a.Inbox.Done(cmds[len(cmds)-1].Seq)
-		if reply != "" && !strings.EqualFold(reply, "IDLE") {
-			a.Inbox.Notify(reply) // the operator asked something; this is the answer
+		// Every command gets an answer: the console shows the conversation, and
+		// a line met with silence reads as a command that was lost.
+		answer := reply
+		if answer == "" || strings.EqualFold(answer, "IDLE") {
+			answer = unspoken(calls)
+		}
+		if answer != "" {
+			a.Inbox.Notify(answer)
 		}
 	}
 	a.trace(t, human, calls, reply)
+}
+
+// unspoken answers a command the model acted on and then said nothing about:
+// the last thing it did and how that ended. Empty when the model has already
+// answered through notify_operator.
+func unspoken(calls []call) string {
+	if len(calls) == 0 {
+		return "I did nothing for that, and have nothing to report."
+	}
+	for _, c := range calls {
+		if c.Name == "notify_operator" {
+			return ""
+		}
+	}
+	last := calls[len(calls)-1]
+	// A skill's result is a line per step; the last one is how it ended.
+	lines := strings.Split(strings.TrimSpace(last.Result), "\n")
+	return last.Name + ": " + lines[len(lines)-1]
 }
 
 // rearmPct is how far above the highest level the battery must recover before

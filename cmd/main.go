@@ -58,7 +58,7 @@ func run(configPath string, printPrompt bool, log *slog.Logger) error {
 	robotCfg := inputs.DefaultRobotStateConfig().WithChargeAt(cfg.ChargeAtPct)
 	robot := inputs.NewRobotState(sensorBE, robotCfg)
 	tasks := inputs.NewTaskStatus(sensorBE, inputs.DefaultTaskStatusConfig())
-	box := inbox.New(cfg.Inbox.Addr, cfg.Inbox.Token, log)
+	box := inbox.New(cfg.Inbox.Addr, cfg.Inbox.Token, cfg.DryRun, log)
 	mem, err := memory.OpenLog(filepath.Join(cfg.MemoryDir, "episodes.jsonl"), 10)
 	if err != nil {
 		return fmt.Errorf("memory: %w", err)

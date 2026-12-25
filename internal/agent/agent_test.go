@@ -53,7 +53,7 @@ type fixture struct {
 func newFixture(t *testing.T, replies ...llm.Message) *fixture {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	f := &fixture{llm: &scripted{replies: replies}, box: inbox.New("", "", log)}
+	f := &fixture{llm: &scripted{replies: replies}, box: inbox.New("", "", false, log)}
 	reg := tool.NewRegistry(false)
 	_ = reg.Add(tool.Tool{
 		Name: "cancel_task", Class: tool.Safer,
@@ -90,6 +90,24 @@ func say(t *testing.T, box *inbox.Inbox, text string) {
 	if rec.Code != 202 {
 		t.Fatalf("POST /command = %d", rec.Code)
 	}
+}
+
+// agentLines is what the agent has said in the conversation, oldest first.
+func agentLines(t *testing.T, box *inbox.Inbox) []string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	box.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/conversation", nil))
+	var c inbox.Conversation
+	if err := json.Unmarshal(rec.Body.Bytes(), &c); err != nil {
+		t.Fatalf("GET /conversation: %v in %s", err, rec.Body)
+	}
+	var out []string
+	for _, e := range c.Entries {
+		if e.Role == inbox.RoleAgent {
+			out = append(out, e.Text)
+		}
+	}
+	return out
 }
 
 func tick() runtime.Tick { return runtime.Tick{N: 1, Trigger: "wake", Prompt: "PROMPT"} }
@@ -212,4 +230,47 @@ func TestChargesOnLowBattery(t *testing.T) {
 	step("charged", 80, 3)
 	robot.State = "IDLE"
 	step("low again", 30, 4)
+}
+
+// Every command gets exactly one answer in the conversation, whether or not
+// the model ends its turn with words: a console shows the operator's line, and
+// silence after it reads as a command that was lost.
+func TestEveryCommandIsAnswered(t *testing.T) {
+	silent := llm.Message{Role: "assistant", Content: "IDLE"}
+	for name, tc := range map[string]struct {
+		replies []llm.Message
+		want    string
+	}{
+		"the model's own words":       {[]llm.Message{{Role: "assistant", Content: "The battery is at 89%."}}, "The battery is at 89%."},
+		"acted, then said nothing":    {[]llm.Message{callMsg("cancel_task", `{"id":"robot01-goal-1"}`), silent}, "cancel_task: canceled"},
+		"did nothing and said so":     {[]llm.Message{silent}, "I did nothing for that, and have nothing to report."},
+		"acted, and an empty content": {[]llm.Message{callMsg("cancel_task", `{"id":"robot01-goal-1"}`), {Role: "assistant"}}, "cancel_task: canceled"},
+	} {
+		f := newFixture(t, tc.replies...)
+		say(t, f.box, "do the thing")
+		f.OnTick(context.Background(), tick())
+		if got := agentLines(t, f.box); len(got) != 1 || got[0] != tc.want {
+			t.Errorf("%s: the agent said %q, want one line %q", name, got, tc.want)
+		}
+	}
+}
+
+// A turn nobody asked for stays silent: the fallback is an answer, not a log.
+func TestUnpromptedTurnSaysNothing(t *testing.T) {
+	f := newFixture(t, callMsg("cancel_task", `{"id":"robot01-agent-1"}`), llm.Message{Role: "assistant", Content: "IDLE"})
+	f.OnTick(context.Background(), tick())
+	if got := agentLines(t, f.box); len(got) != 0 {
+		t.Fatalf("the agent said %q with no command waiting", got)
+	}
+}
+
+func TestUnspokenLeavesTheModelsOwnAnswerAlone(t *testing.T) {
+	calls := []call{{Name: "notify_operator", Result: "operator notified"}, {Name: "list_places", Result: "A\nB"}}
+	if got := unspoken(calls); got != "" {
+		t.Fatalf("unspoken = %q, want nothing: notify_operator was the answer", got)
+	}
+	// A skill's result is a line per step; the last is how it ended.
+	if got := unspoken([]call{{Name: "go_to_place", Result: "step 1: found\nstep 2: dispatched robot01-agent-7\n"}}); got != "go_to_place: step 2: dispatched robot01-agent-7" {
+		t.Fatalf("unspoken = %q", got)
+	}
 }

@@ -1,6 +1,7 @@
 // Package inbox is how a human interrupts the agent: a small HTTP endpoint
-// that takes a text command and wakes the runtime at once. It is also the
-// "operator_inbox" sensor, so pending commands show up in the prompt.
+// that takes a text command and wakes the runtime at once, and keeps what both
+// sides said for a console to read. It is also the "operator_inbox" sensor, so
+// pending commands show up in the prompt.
 package inbox
 
 import (
@@ -12,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +27,7 @@ const WakeReason = "operator_inbox:command"
 
 // Command is one thing the operator said.
 type Command struct {
+	ID   int64     `json:"id"` // its Entry's id in the conversation
 	Seq  int       `json:"seq"`
 	Text string    `json:"text"`
 	At   time.Time `json:"at"`
@@ -36,28 +39,53 @@ type Message struct {
 	At   time.Time `json:"at"`
 }
 
+// Entry is one line of the conversation, from either side.
+type Entry struct {
+	ID   int64     `json:"id"`
+	Role string    `json:"role"` // RoleOperator or RoleAgent
+	Text string    `json:"text"`
+	At   time.Time `json:"at"`
+}
+
+const (
+	RoleOperator = "operator"
+	RoleAgent    = "agent"
+)
+
+// Conversation is what GET /conversation answers.
+type Conversation struct {
+	Entries []Entry `json:"entries"`
+	// Busy: a command is still waiting for the agent.
+	Busy bool `json:"busy"`
+	// DryRun: the agent decides but does not act, so a console can say so.
+	DryRun bool `json:"dry_run"`
+}
+
 type Inbox struct {
-	addr  string
-	token string // when set, requests need "Authorization: Bearer <token>"
-	log   *slog.Logger
+	addr   string
+	token  string // when set, requests need "Authorization: Bearer <token>"
+	dryRun bool
+	log    *slog.Logger
 
 	mu      sync.Mutex
 	seq     int
 	pending []Command
-	outbox  []Message
+	entries []Entry // both sides, oldest first; memory only
+	lastID  int64
 	wake    inputs.WakeFunc
 }
 
 const (
 	maxCommandBytes = 2000
 	maxPending      = 20
-	maxOutbox       = 50
+	maxEntries      = 200
+	maxMessages     = 50
 )
 
 // New makes an inbox listening on addr. Commands can move the robot, so bind
-// to localhost unless a token is set.
-func New(addr, token string, log *slog.Logger) *Inbox {
-	return &Inbox{addr: addr, token: token, log: log}
+// to localhost unless a token is set. dryRun is only reported, never acted on.
+func New(addr, token string, dryRun bool, log *slog.Logger) *Inbox {
+	return &Inbox{addr: addr, token: token, dryRun: dryRun, log: log}
 }
 
 func (in *Inbox) Name() string { return "operator_inbox" }
@@ -86,7 +114,8 @@ func (in *Inbox) Run(ctx context.Context, wake inputs.WakeFunc) error {
 	return ctx.Err()
 }
 
-// Handler serves POST /command {"text": "..."} and GET /messages.
+// Handler serves POST /command {"text": "..."}, GET /conversation?after=<id>
+// and GET /messages.
 func (in *Inbox) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /command", func(w http.ResponseWriter, r *http.Request) {
@@ -112,10 +141,30 @@ func (in *Inbox) Handler() http.Handler {
 		w.WriteHeader(http.StatusAccepted)
 		_ = json.NewEncoder(w).Encode(cmd)
 	})
+	mux.HandleFunc("GET /conversation", func(w http.ResponseWriter, r *http.Request) {
+		var after int64
+		if s := r.URL.Query().Get("after"); s != "" {
+			var err error
+			if after, err = strconv.ParseInt(s, 10, 64); err != nil {
+				http.Error(w, "after must be an entry id", http.StatusBadRequest)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(in.conversation(after))
+	})
 	mux.HandleFunc("GET /messages", func(w http.ResponseWriter, _ *http.Request) {
+		out := []Message{}
 		in.mu.Lock()
-		out := append([]Message{}, in.outbox...)
+		for _, e := range in.entries {
+			if e.Role == RoleAgent {
+				out = append(out, Message{Text: e.Text, At: e.At})
+			}
+		}
 		in.mu.Unlock()
+		if len(out) > maxMessages {
+			out = out[len(out)-maxMessages:]
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(out)
 	})
@@ -138,7 +187,8 @@ func (in *Inbox) add(text string) (Command, bool) {
 		return Command{}, false
 	}
 	in.seq++
-	cmd := Command{Seq: in.seq, Text: text, At: time.Now()}
+	e := in.say(RoleOperator, text)
+	cmd := Command{ID: e.ID, Seq: in.seq, Text: text, At: e.At}
 	in.pending = append(in.pending, cmd)
 	wake := in.wake
 	in.mu.Unlock()
@@ -167,15 +217,45 @@ func (in *Inbox) Done(seq int) {
 	in.pending = in.pending[i:]
 }
 
-// Notify keeps a message for the operator (GET /messages) and logs it.
+// Notify keeps a message for the operator (GET /conversation, GET /messages)
+// and logs it.
 func (in *Inbox) Notify(text string) {
 	in.log.Warn("notify operator", "message", text)
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	in.outbox = append(in.outbox, Message{Text: text, At: time.Now()})
-	if len(in.outbox) > maxOutbox {
-		in.outbox = in.outbox[len(in.outbox)-maxOutbox:]
+	in.say(RoleAgent, text)
+}
+
+// say adds one line to the conversation. The caller holds in.mu.
+func (in *Inbox) say(role, text string) Entry {
+	// To the millisecond: "at" is then three digits of a second at most, the
+	// one form every browser's Date parses.
+	now := time.Now().Truncate(time.Millisecond)
+	// Unix ms, so a console's cursor stays behind new lines across a restart;
+	// stepped past the last id so two lines in one millisecond stay apart.
+	// shortcut: a clock set back across a restart hides new lines from a
+	// console holding an older cursor until it reloads; persist lastID if
+	// robots turn out to boot without a clock.
+	in.lastID = max(now.UnixMilli(), in.lastID+1)
+	e := Entry{ID: in.lastID, Role: role, Text: text, At: now}
+	in.entries = append(in.entries, e)
+	if len(in.entries) > maxEntries {
+		in.entries = in.entries[len(in.entries)-maxEntries:]
 	}
+	return e
+}
+
+// conversation is every line after the given id, with the agent's state.
+func (in *Inbox) conversation(after int64) Conversation {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	c := Conversation{Entries: []Entry{}, Busy: len(in.pending) > 0, DryRun: in.dryRun}
+	for _, e := range in.entries {
+		if e.ID > after {
+			c.Entries = append(c.Entries, e)
+		}
+	}
+	return c
 }
 
 func (in *Inbox) Snapshot() inputs.Snapshot {
