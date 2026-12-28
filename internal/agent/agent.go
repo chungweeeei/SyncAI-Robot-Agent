@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/inbox"
@@ -48,9 +47,6 @@ type Agent struct {
 	// touches them.
 	chargedAt    int    // lowest level a charge was started at; 0 = none
 	chargeNotice string // last reason given for not starting one
-
-	mu        sync.Mutex
-	loggedSeq int // last operator command written to memory
 }
 
 type call struct {
@@ -74,15 +70,6 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 			a.remember("event", r)
 		}
 	}
-	a.mu.Lock()
-	for _, c := range cmds {
-		if c.Seq > a.loggedSeq {
-			a.loggedSeq = c.Seq
-			a.remember("operator", fmt.Sprintf("%q", c.Text))
-		}
-	}
-	a.mu.Unlock()
-
 	if human {
 		// Only a turn acting on a human's command may touch a human's task or
 		// start one of its own choice.
@@ -116,9 +103,12 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 	user := "Trigger: " + strings.Join(append([]string{t.Trigger}, t.Reasons...), ", ") + "."
 	if human {
 		// The message is quoted here, not only listed in operator_inbox: the
-		// model has taken the last operator line of its memory for the newest
-		// one and carried that out a second time.
-		user = fmt.Sprintf("The operator has just sent this message: %q. First decide what it is. A question or a remark: answer it with notify_operator, and call no tool that starts, pauses, resumes or cancels a task. A request to do something: do exactly that, now. Act only on this message: the operator messages in memory are earlier ones and already handled.", cmds[len(cmds)-1].Text)
+		// model has taken an earlier operator line for the newest one and
+		// carried that out a second time. The last sentence keeps the two
+		// sources apart: told only to answer from the conversation, it said
+		// the robot was heading to a place an old line named; told nothing,
+		// it did not look there for the operator's name.
+		user = fmt.Sprintf("The operator has just sent this message: %q. First decide what it is. A question or a remark: answer it with notify_operator, and call no tool that starts, pauses, resumes or cancels a task. A request to do something: do exactly that, now. Act only on this message. The conversation in the observations is earlier and already handled: read it to understand what this message refers to (a name, a place, 'there', 'again'), and never carry out one of its lines by itself. If the message asks what was said earlier (the operator's name, what you told them), the answer is in the conversation; what the robot is doing now is in robot_state and task_status, never in the conversation.", cmds[len(cmds)-1].Text)
 	}
 	msgs := []llm.Message{{Role: "system", Content: t.Prompt}, {Role: "user", Content: user}}
 
@@ -294,7 +284,11 @@ func (a *Agent) run(ctx context.Context, name, args string) call {
 		out = "ERROR: " + err.Error()
 	}
 	a.Log.Info("tool call", "name", name, "args", args, "result", out)
-	a.remember("action", fmt.Sprintf("%s(%s) -> %s", name, args, out))
+	// What it told the operator is in the conversation; said twice in the
+	// prompt, an old line is taken for a new one.
+	if name != "notify_operator" {
+		a.remember("action", fmt.Sprintf("%s(%s) -> %s", name, args, out))
+	}
 	return call{Name: name, Args: args, Result: out}
 }
 

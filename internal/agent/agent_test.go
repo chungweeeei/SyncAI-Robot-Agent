@@ -53,7 +53,8 @@ type fixture struct {
 func newFixture(t *testing.T, replies ...llm.Message) *fixture {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	f := &fixture{llm: &scripted{replies: replies}, box: inbox.New("", "", false, log)}
+	box, _ := inbox.New("", "", false, "", log)
+	f := &fixture{llm: &scripted{replies: replies}, box: box}
 	reg := tool.NewRegistry(false)
 	_ = reg.Add(tool.Tool{
 		Name: "cancel_task", Class: tool.Safer,
@@ -423,5 +424,31 @@ func TestInstructionQuotesTheNewestCommand(t *testing.T) {
 	user := f.llm.seen[0][1].Content
 	if !strings.Contains(user, `"機器人現在在哪裡？"`) || strings.Contains(user, "where is the robot?") {
 		t.Fatalf("instruction = %q", user)
+	}
+}
+
+// What was said is the conversation's to remember. In the event log too, an
+// old command stands in the prompt twice and is taken for a new one.
+func TestWhatWasSaidStaysOutOfTheEventLog(t *testing.T) {
+	f := newFixture(t, callMsg("notify_operator", `{"message":"The battery is at 89%."}`))
+	_ = f.Tools.Add(tool.Tool{Name: "notify_operator", Run: func(context.Context, json.RawMessage) (string, error) {
+		f.box.Notify("The battery is at 89%.")
+		return "operator notified", nil
+	}})
+	say(t, f.box, "what is the battery level?")
+	f.OnTick(context.Background(), tick())
+	if got := f.Mem.Snapshot().Text; got != "" {
+		t.Fatalf("event log = %q, want nothing: only the two sides spoke", got)
+	}
+	if got := f.box.History().Snapshot().Text; !strings.Contains(got, `operator: "what is the battery level?"`) || !strings.Contains(got, `you: "The battery is at 89%."`) {
+		t.Fatalf("conversation = %q, want both lines", got)
+	}
+
+	// A real action is still an event.
+	f = newFixture(t, callMsg("cancel_task", `{"id":"robot01-goal-1"}`))
+	say(t, f.box, "cancel that task")
+	f.OnTick(context.Background(), tick())
+	if got := f.Mem.Snapshot().Text; !strings.Contains(got, "cancel_task") || strings.Contains(got, "cancel that task") {
+		t.Fatalf("event log = %q, want the action without the operator's words", got)
 	}
 }

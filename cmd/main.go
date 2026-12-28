@@ -58,7 +58,10 @@ func run(configPath string, printPrompt bool, log *slog.Logger) error {
 	robotCfg := inputs.DefaultRobotStateConfig().WithChargeAt(cfg.ChargeAtPct)
 	robot := inputs.NewRobotState(sensorBE, robotCfg)
 	tasks := inputs.NewTaskStatus(sensorBE, inputs.DefaultTaskStatusConfig())
-	box := inbox.New(cfg.Inbox.Addr, cfg.Inbox.Token, cfg.DryRun, log)
+	box, err := inbox.New(cfg.Inbox.Addr, cfg.Inbox.Token, cfg.DryRun, filepath.Join(cfg.MemoryDir, "conversation.jsonl"), log)
+	if err != nil {
+		return fmt.Errorf("conversation: %w", err)
+	}
 	mem, err := memory.OpenLog(filepath.Join(cfg.MemoryDir, "episodes.jsonl"), 10)
 	if err != nil {
 		return fmt.Errorf("memory: %w", err)
@@ -119,7 +122,9 @@ func run(configPath string, printPrompt bool, log *slog.Logger) error {
 	}
 
 	log.Info("agent starting", "name", cfg.Name, "dry_run", cfg.DryRun, "model", cfg.LLM.Model, "backend", cfg.Backend.URL)
-	sensors := []inputs.Sensor{box, robot, tasks, notes, mem}
+	// The conversation before the commands that are waiting: the model reads
+	// them in the order they were said.
+	sensors := []inputs.Sensor{box.History(), box, robot, tasks, notes, mem}
 	return runtime.New(sensors, runtime.PromptConfig{
 		SystemPromptBase:     cfg.SystemPromptBase,
 		SystemGovernance:     cfg.SystemGovernance,

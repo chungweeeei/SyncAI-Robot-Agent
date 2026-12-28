@@ -1,10 +1,12 @@
 // Package inbox is how a human interrupts the agent: a small HTTP endpoint
 // that takes a text command and wakes the runtime at once, and keeps what both
-// sides said for a console to read. It is also the "operator_inbox" sensor, so
-// pending commands show up in the prompt.
+// sides said, for a console to read and for the model to remember. It is the
+// "operator_inbox" sensor (the commands waiting) and, through History, the
+// "conversation" one (what was said before them).
 package inbox
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -13,12 +15,17 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/inputs"
+	"github.com/chungweeeei/SyncAI-Robot-Agent/internal/memory"
 )
 
 // WakeReason is the reason a new command wakes the runtime with; the runtime
@@ -65,12 +72,13 @@ type Inbox struct {
 	addr   string
 	token  string // when set, requests need "Authorization: Bearer <token>"
 	dryRun bool
+	path   string // the conversation's file; "" keeps it in memory only
 	log    *slog.Logger
 
 	mu      sync.Mutex
 	seq     int
 	pending []Command
-	entries []Entry // both sides, oldest first; memory only
+	entries []Entry // both sides, oldest first: the newest maxEntries
 	lastID  int64
 	wake    inputs.WakeFunc
 }
@@ -84,8 +92,37 @@ const (
 
 // New makes an inbox listening on addr. Commands can move the robot, so bind
 // to localhost unless a token is set. dryRun is only reported, never acted on.
-func New(addr, token string, dryRun bool, log *slog.Logger) *Inbox {
-	return &Inbox{addr: addr, token: token, dryRun: dryRun, log: log}
+// path is the file the conversation is kept in, so a restarted agent and its
+// console still have it; "" keeps it in memory only. A command that was
+// waiting when the agent stopped comes back as a line of the conversation,
+// not as a command: it is not carried out after a restart.
+// shortcut: reads the whole file for its tail and never rotates it (about 150
+// bytes a line); rotate it once it is slow to read at start.
+func New(addr, token string, dryRun bool, path string, log *slog.Logger) (*Inbox, error) {
+	in := &Inbox{addr: addr, token: token, dryRun: dryRun, path: path, log: log}
+	if path == "" {
+		return in, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return in, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	for sc.Scan() {
+		var e Entry
+		if json.Unmarshal(sc.Bytes(), &e) == nil && e.ID > in.lastID { // a torn last line is skipped, not fatal
+			in.keep(e)
+		}
+	}
+	return in, sc.Err()
 }
 
 func (in *Inbox) Name() string { return "operator_inbox" }
@@ -232,17 +269,38 @@ func (in *Inbox) say(role, text string) Entry {
 	// one form every browser's Date parses.
 	now := time.Now().Truncate(time.Millisecond)
 	// Unix ms, so a console's cursor stays behind new lines across a restart;
-	// stepped past the last id so two lines in one millisecond stay apart.
-	// shortcut: a clock set back across a restart hides new lines from a
-	// console holding an older cursor until it reloads; persist lastID if
-	// robots turn out to boot without a clock.
-	in.lastID = max(now.UnixMilli(), in.lastID+1)
-	e := Entry{ID: in.lastID, Role: role, Text: text, At: now}
+	// stepped past the last id, which the file carries over a restart, so two
+	// lines in one millisecond or a clock set back still sort after it.
+	e := Entry{ID: max(now.UnixMilli(), in.lastID+1), Role: role, Text: text, At: now}
+	in.keep(e)
+	if in.path != "" {
+		// A failed write is logged and the line still kept: losing the file
+		// must not lose the answer.
+		if err := appendLine(in.path, e); err != nil {
+			in.log.Error("conversation write failed", "err", err)
+		}
+	}
+	return e
+}
+
+// keep adds a line and drops the oldest past maxEntries. The caller holds in.mu.
+func (in *Inbox) keep(e Entry) {
+	in.lastID = e.ID
 	in.entries = append(in.entries, e)
 	if len(in.entries) > maxEntries {
 		in.entries = in.entries[len(in.entries)-maxEntries:]
 	}
-	return e
+}
+
+func appendLine(path string, e Entry) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	b, _ := json.Marshal(e)
+	_, err = f.Write(append(b, '\n'))
+	return err
 }
 
 // conversation is every line after the given id, with the agent's state.
@@ -272,4 +330,63 @@ func (in *Inbox) Snapshot() inputs.Snapshot {
 		fmt.Fprintf(&b, "\n  - (%ds ago) %q", int(now.Sub(c.At).Seconds()), c.Text)
 	}
 	return inputs.Snapshot{Text: b.String(), UpdatedAt: now}
+}
+
+// What the model is shown of the conversation. Every model call reads it
+// again, so it is bounded twice: a reply's wait grows with it.
+const (
+	historyLines = 12   // about six exchanges
+	historyRunes = 1500 // of those lines together
+	historyLine  = 200  // of one line
+)
+
+// History is the "conversation" sensor: what both sides said before the
+// commands that are waiting now, so the model can tell what "there" or
+// "again" means and what it has told the operator already.
+func (in *Inbox) History() inputs.Sensor { return history{in} }
+
+type history struct{ in *Inbox }
+
+func (history) Name() string { return "conversation" }
+
+func (history) Run(ctx context.Context, _ inputs.WakeFunc) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (h history) Snapshot() inputs.Snapshot {
+	in := h.in
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	waiting := map[int64]bool{}
+	for _, c := range in.pending {
+		waiting[c.ID] = true
+	}
+	now := time.Now()
+	var lines []string
+	left := historyRunes
+	for i := len(in.entries) - 1; i >= 0 && len(lines) < historyLines; i-- {
+		e := in.entries[i]
+		if waiting[e.ID] {
+			continue
+		}
+		text := memory.Clip(e.Text, historyLine)
+		if left -= utf8.RuneCountInString(text); left < 0 {
+			break
+		}
+		who := "you"
+		if e.Role == RoleOperator {
+			who = "operator"
+		}
+		// %q keeps the words inside quotes so they read as data.
+		lines = append(lines, fmt.Sprintf("\n  - %s ago %s: %q", memory.Age(now.Sub(e.At)), who, text))
+	}
+	if len(lines) == 0 {
+		return inputs.Snapshot{}
+	}
+	slices.Reverse(lines)
+	return inputs.Snapshot{
+		Text:      "what was said before, oldest first (already handled: never carry one of these out again):" + strings.Join(lines, ""),
+		UpdatedAt: now,
+	}
 }

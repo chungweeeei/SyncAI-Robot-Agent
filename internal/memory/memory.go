@@ -2,8 +2,9 @@
 // rebuilt from scratch every tick, so anything worth keeping lives here and
 // comes back in as a sensor.
 //
-//   - Log: an append-only event log (actions, operator commands, robot
-//     events). Its tail is the short-term memory; the file is the long-term one.
+//   - Log: an append-only event log (actions, robot events). Its tail is the
+//     short-term memory; the file is the long-term one. What was said is not
+//     here: that is the inbox's conversation.
 //   - Notes: standing instructions the operator gave ("stay out of building B").
 //
 // Both are written by code, never free-form by the model.
@@ -28,7 +29,7 @@ import (
 // Entry is one remembered event.
 type Entry struct {
 	Time time.Time `json:"time"`
-	Kind string    `json:"kind"` // action | operator | event
+	Kind string    `json:"kind"` // action | event
 	Text string    `json:"text"`
 }
 
@@ -83,7 +84,7 @@ func (l *Log) keep(e Entry) {
 // Append records an event. A failed write is reported but the entry still
 // reaches the prompt: losing the file must not make the agent repeat itself.
 func (l *Log) Append(kind, text string) error {
-	e := Entry{Time: time.Now(), Kind: kind, Text: clip(text, 300)}
+	e := Entry{Time: time.Now(), Kind: kind, Text: Clip(text, 300)}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.keep(e)
@@ -117,7 +118,7 @@ func (l *Log) Snapshot() inputs.Snapshot {
 	var b strings.Builder
 	b.WriteString("what happened recently, oldest first (do not repeat an action that was just done):")
 	for _, e := range l.tail {
-		fmt.Fprintf(&b, "\n  - %s ago [%s] %s", age(now.Sub(e.Time)), e.Kind, e.Text)
+		fmt.Fprintf(&b, "\n  - %s ago [%s] %s", Age(now.Sub(e.Time)), e.Kind, e.Text)
 	}
 	return inputs.Snapshot{Text: b.String(), UpdatedAt: now}
 }
@@ -212,7 +213,7 @@ func (n *Notes) Tools() []tool.Tool {
 				if len(n.notes) >= maxNotes {
 					return "", fmt.Errorf("already %d standing instructions; forget one first", maxNotes)
 				}
-				n.notes = append(n.notes, clip(a.Text, 300))
+				n.notes = append(n.notes, Clip(a.Text, 300))
 				return "remembered", n.save()
 			},
 		},
@@ -236,8 +237,8 @@ func (n *Notes) Tools() []tool.Tool {
 	}
 }
 
-// clip flattens text to one line and bounds it: it goes into every prompt.
-func clip(s string, maxRunes int) string {
+// Clip flattens text to one line and bounds it: it goes into every prompt.
+func Clip(s string, maxRunes int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if r := []rune(s); len(r) > maxRunes {
 		return string(r[:maxRunes]) + "…"
@@ -245,7 +246,8 @@ func clip(s string, maxRunes int) string {
 	return s
 }
 
-func age(d time.Duration) string {
+// Age is how long ago, in the prompt's short form ("40s", "5m", "3h", "2d").
+func Age(d time.Duration) string {
 	switch {
 	case d < time.Minute:
 		return fmt.Sprintf("%ds", int(d.Seconds()))

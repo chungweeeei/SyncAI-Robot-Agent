@@ -7,9 +7,21 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// open makes an inbox on the conversation file at path; "" keeps it in memory.
+func open(t *testing.T, path, token string, dryRun bool) *Inbox {
+	t.Helper()
+	in, err := New("", token, dryRun, path, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return in
+}
 
 func post(in *Inbox, body, token string) int {
 	req := httptest.NewRequest(http.MethodPost, "/command", strings.NewReader(body))
@@ -22,7 +34,7 @@ func post(in *Inbox, body, token string) int {
 }
 
 func TestCommandFlow(t *testing.T) {
-	in := New("", "", false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	in := open(t, "", "", false)
 	var woke []string
 	in.wake = func(r string) { woke = append(woke, r) }
 
@@ -56,7 +68,7 @@ func TestCommandFlow(t *testing.T) {
 }
 
 func TestTokenRequired(t *testing.T) {
-	in := New("", "s3cret", false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	in := open(t, "", "s3cret", false)
 	if got := post(in, `{"text":"stop"}`, ""); got != http.StatusUnauthorized {
 		t.Fatalf("no token = %d", got)
 	}
@@ -69,7 +81,7 @@ func TestTokenRequired(t *testing.T) {
 }
 
 func TestPendingIsBounded(t *testing.T) {
-	in := New("", "", false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	in := open(t, "", "", false)
 	for range maxPending {
 		post(in, `{"text":"x"}`, "")
 	}
@@ -91,7 +103,7 @@ func get(t *testing.T, in *Inbox, path string, into any) {
 }
 
 func TestConversation(t *testing.T) {
-	in := New("", "", true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	in := open(t, "", "", true)
 
 	var c Conversation
 	get(t, in, "/conversation", &c)
@@ -144,7 +156,7 @@ func TestConversation(t *testing.T) {
 }
 
 func TestConversationIsBounded(t *testing.T) {
-	in := New("", "", false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	in := open(t, "", "", false)
 	for i := range maxEntries + 10 {
 		in.Notify(fmt.Sprint(i))
 	}
@@ -157,5 +169,87 @@ func TestConversationIsBounded(t *testing.T) {
 	get(t, in, "/messages", &msgs)
 	if len(msgs) != maxMessages || msgs[maxMessages-1].Text != fmt.Sprint(maxEntries+9) {
 		t.Fatalf("%d messages ending %q, want the newest %d", len(msgs), msgs[len(msgs)-1].Text, maxMessages)
+	}
+}
+
+// A restarted agent, and the console reading it, still have the conversation.
+func TestConversationSurvivesRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sub", "conversation.jsonl")
+	in := open(t, path, "", false)
+	post(in, `{"text":"go to the door"}`, "")
+	in.Notify("On my way.")
+	var before Conversation
+	get(t, in, "/conversation", &before)
+
+	// A torn last line (power cut mid-write) must not stop the agent from starting.
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	_, _ = f.WriteString(`{"id":17`)
+	f.Close()
+
+	in = open(t, path, "", false)
+	var after Conversation
+	get(t, in, "/conversation", &after)
+	if len(after.Entries) != 2 || after.Entries[0] != before.Entries[0] || after.Entries[1] != before.Entries[1] {
+		t.Fatalf("after a restart = %+v, want %+v", after.Entries, before.Entries)
+	}
+	// The command that was waiting is a line of the conversation now, not a
+	// command: nothing is carried out because the agent came back.
+	if len(in.Pending()) != 0 || after.Busy || !strings.Contains(in.History().Snapshot().Text, `operator: "go to the door"`) {
+		t.Fatalf("pending %v, busy %v, history %q", in.Pending(), after.Busy, in.History().Snapshot().Text)
+	}
+	// A console's cursor stays behind what is said next.
+	in.Notify("Arrived.")
+	get(t, in, fmt.Sprintf("/conversation?after=%d", before.Entries[1].ID), &after)
+	if len(after.Entries) != 1 || after.Entries[0].Text != "Arrived." {
+		t.Fatalf("after the old cursor = %+v, want the one new line", after.Entries)
+	}
+
+	for i := range maxEntries + 5 {
+		in.Notify(fmt.Sprint(i))
+	}
+	in = open(t, path, "", false)
+	get(t, in, "/conversation", &after)
+	if len(after.Entries) != maxEntries || after.Entries[maxEntries-1].Text != fmt.Sprint(maxEntries+4) {
+		t.Fatalf("%d entries loaded, want the newest %d", len(after.Entries), maxEntries)
+	}
+}
+
+// The model is shown what was said before the waiting command, and no more
+// than a bounded tail of it.
+func TestHistory(t *testing.T) {
+	in := open(t, "", "", false)
+	text := func() string { return in.History().Snapshot().Text }
+	if text() != "" {
+		t.Fatalf("no conversation yet, got %q", text())
+	}
+	post(in, `{"text":"where is A?"}`, "")
+	if text() != "" {
+		t.Fatalf("a waiting command is not history, got %q", text())
+	}
+	in.Notify("A is at (6.4, 31.9).")
+	in.Done(in.Pending()[0].Seq)
+	post(in, `{"text":"go there"}`, "")
+	got := text()
+	op, you := strings.Index(got, `operator: "where is A?"`), strings.Index(got, `you: "A is at (6.4, 31.9)."`)
+	if op < 0 || you < op || strings.Contains(got, "go there") {
+		t.Fatalf("want the handled exchange, oldest first, without the waiting command; got %q", got)
+	}
+
+	in = open(t, "", "", false)
+	for i := range historyLines + 8 {
+		in.Notify(fmt.Sprintf("line %d", i))
+	}
+	got = text()
+	if n := strings.Count(got, "\n"); n != historyLines || strings.Contains(got, `"line 7"`) || !strings.HasSuffix(got, fmt.Sprintf(`"line %d"`, historyLines+7)) {
+		t.Fatalf("%d lines, want the newest %d: %q", n, historyLines, got)
+	}
+
+	in = open(t, "", "", false)
+	for range historyLines {
+		in.Notify(strings.Repeat("長", 900))
+	}
+	got = text()
+	if n := strings.Count(got, "\n"); n != historyRunes/(historyLine+1) || strings.Contains(got, strings.Repeat("長", historyLine+1)) {
+		t.Fatalf("%d lines of %d runes at most, want %d: the lines together are bounded too", n, historyLine, historyRunes/(historyLine+1))
 	}
 }

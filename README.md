@@ -44,8 +44,30 @@ curl 'localhost:8090/conversation?after=0'                  # both sides, for a 
 never straight from a browser): `{"entries": [{"id", "role", "text", "at"}],
 "busy", "dry_run"}`. `role` is `operator` or `agent`; `after` is the last `id`
 the caller has, so a poll gets only what is new. `busy` is true while a command
-waits for the agent. The last 200 lines are kept, in memory only: a restart
-starts an empty conversation.
+waits for the agent. The last 200 lines are served; every line is kept in
+`memory/conversation.jsonl`, so a restart keeps the conversation and the ids.
+
+## Memory
+
+The model remembers nothing by itself: every decision starts from a prompt
+built again, and what it knows of the past is these three sections of it.
+
+| In the prompt | What | How much | Kept in |
+|---|---|---|---|
+| `conversation` | What the operator and the agent said, before the command that is waiting | The newest 12 lines, 1500 characters together, 200 a line | `memory/conversation.jsonl` |
+| `memory` | Robot events and the agent's tool calls | The newest 10, 300 characters each | `memory/episodes.jsonl` |
+| `standing_instructions` | What the operator told it to always follow (`remember`, `forget`) | At most 20 | `memory/notes.json` |
+
+There is one conversation for the robot, shared by everyone who talks to it.
+A line older than the newest 12 is still in the file and the console, but the
+model no longer sees it: nothing sums the conversation up or searches it. A
+command that was waiting when the agent stopped is not carried out after the
+restart; it stays in the conversation as a line nobody answered.
+
+What was said is in `conversation` only, never in `memory` too: with an
+operator's line in the prompt twice, the model took the old one for a new
+command. Every line of `conversation` is read again on every model call, so
+its bounds are part of the reply time below.
 
 ## Reply time
 
@@ -66,8 +88,8 @@ code (`internal/agent`), not in the prompt, so they hold whatever the model:
   cut there is answered "I could not settle on an answer to that...", never
   shown half-written and never acted on.
 - The instruction quotes the operator's newest message. With the message only
-  listed in `operator_inbox`, the model took the last operator line of its
-  memory for the newest one and carried that command out a second time.
+  listed in `operator_inbox`, the model took an earlier operator line for the
+  newest one and carried that command out a second time.
 
 A line "reply with the tool call alone, no reasoning" halves what the model
 writes and was tried: it then invents coordinates and sends the robot to the
@@ -79,11 +101,11 @@ wrong place. Leave the model its notes.
 |---|---|
 | `internal/runtime` | The loop: a slow timer plus sensor wakes; rebuilds the prompt every tick |
 | `internal/inputs` | Sensors: `robot_state`, `task_status` |
-| `internal/inbox` | Operator commands over HTTP; a new command interrupts the running decision. Keeps the conversation a console reads |
+| `internal/inbox` | Operator commands over HTTP; a new command interrupts the running decision. Keeps the conversation: a console reads it, the model is shown its tail |
 | `internal/agent` | One decision: model, tool calls, results fed back (at most 5 rounds); the rules that end a turn or skip the model |
 | `internal/tool` | Tools over the backend REST API, and the guard |
 | `internal/skill` | Skills: fixed tool sequences from `config/skills.json`, run by code |
-| `internal/memory` | `episodes.jsonl` (what happened) and `notes.json` (standing instructions) |
+| `internal/memory` | `episodes.jsonl` (what happened: events and tool calls) and `notes.json` (standing instructions) |
 | `internal/llm` | OpenAI-compatible chat client |
 
 ## Rules the guard enforces
