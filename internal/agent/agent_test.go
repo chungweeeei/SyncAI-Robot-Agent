@@ -73,7 +73,7 @@ func newFixture(t *testing.T, replies ...llm.Message) *fixture {
 	f.Agent = &Agent{
 		LLM: f.llm, Tools: reg, Inbox: f.box, Mem: mem, Log: log, Trace: &f.trace, MaxRounds: 5,
 		ActiveTasks: func(context.Context) ([]string, error) { return []string{"robot01-goal-1"}, nil },
-		Standing:    func() bool { return false },
+		Standing:    func() []string { return nil },
 	}
 	return f
 }
@@ -337,11 +337,11 @@ func TestSentWordsAMove(t *testing.T) {
 // included, is the model's to decide.
 func TestMoveFastPath(t *testing.T) {
 	var active []string
-	standing := false
+	var standing []string
 	run := func(texts ...string) (went []string, llmCalls int, said []string) {
 		f := newFixture(t, llm.Message{Role: "assistant", Content: "IDLE"})
 		f.ActiveTasks = func(context.Context) ([]string, error) { return active, nil }
-		f.Standing = func() bool { return standing }
+		f.Standing = func() []string { return standing }
 		_ = f.Tools.Add(
 			tool.Tool{Name: "find_place", Run: func(_ context.Context, a json.RawMessage) (string, error) {
 				var v struct{ Name string }
@@ -389,16 +389,20 @@ func TestMoveFastPath(t *testing.T) {
 	if went, llmCalls, _ := run("where is the robot?", "go to A"); llmCalls != 1 || len(went) != 0 {
 		t.Errorf("two commands: went %v after %d model calls", went, llmCalls)
 	}
-	// A task is running, or the operator left standing instructions: the model's call.
-	for _, busy := range []bool{true, false} {
-		active, standing = nil, !busy
-		if busy {
-			active = []string{"robot01-goal-1"}
+	// A task is running: the model's call.
+	active = []string{"robot01-goal-1"}
+	for _, text := range []string{"go to A", "回去充電"} {
+		if went, llmCalls, _ := run(text); llmCalls != 1 || len(went) != 0 {
+			t.Errorf("%q with a task running: went %v after %d model calls", text, went, llmCalls)
 		}
-		for _, text := range []string{"go to A", "回去充電"} {
-			if went, llmCalls, _ := run(text); llmCalls != 1 || len(went) != 0 {
-				t.Errorf("%q (task running %v, standing %v): went %v after %d model calls", text, busy, standing, went, llmCalls)
-			}
+	}
+	// A standing instruction does not stop the operator's own request: the
+	// robot goes, and the answer lists what is on file.
+	active, standing = nil, []string{"don't go to A"}
+	for _, text := range []string{"go to A", "回去充電"} {
+		went, llmCalls, said := run(text)
+		if llmCalls != 0 || len(went) != 1 || len(said) != 1 || !strings.HasPrefix(said[0], "Going to ") || !strings.HasSuffix(said[0], "stay as they are: don't go to A") {
+			t.Errorf("%q with a standing instruction: went %v after %d model calls, said %q", text, went, llmCalls, said)
 		}
 	}
 }

@@ -64,6 +64,14 @@ model no longer sees it: nothing sums the conversation up or searches it. A
 command that was waiting when the agent stopped is not carried out after the
 restart; it stays in the conversation as a line nobody answered.
 
+A standing instruction steers what the agent decides by itself. It does not
+stop a request the operator makes: "go to A" after "don't go to A" goes to A,
+in code, and the answer lists the standing instructions, which stay as they
+are ("forget ..." removes one). Whether the model keeps a remark as a standing
+instruction is its own choice, so the robot going or staying must not hang on
+it, and a place that must never be entered is a forbidden zone on the map, not
+an instruction here.
+
 What was said is in `conversation` only, never in `memory` too: with an
 operator's line in the prompt twice, the model took the old one for a new
 command. Every line of `conversation` is read again on every model call, so
@@ -79,8 +87,7 @@ code (`internal/agent`), not in the prompt, so they hold whatever the model:
   ("去 A 點", "回到 A 點") or exactly a charge sentence ("go back to the
   charger", "回去充電") runs its tool or skill without the model (`fastVerb`,
   `fastMove`). Anything else is the model's: a question, "don't go to A", a
-  place the map does not have, two commands waiting, a robot already on a task,
-  any command while a standing instruction exists.
+  place the map does not have, two commands waiting, a robot already on a task.
 - An operator's turn ends once `notify_operator` or a state-changing tool has
   worked; the model is not asked again. A move it did not announce is answered
   with a fixed line ("Going to H (30.9 m).").

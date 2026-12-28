@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -162,11 +163,11 @@ func (n *Notes) save() error {
 
 func (n *Notes) Name() string { return "standing_instructions" }
 
-// Any reports whether the operator has left a standing instruction.
-func (n *Notes) Any() bool {
+// List is the operator's standing instructions, oldest first.
+func (n *Notes) List() []string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return len(n.notes) > 0
+	return slices.Clone(n.notes)
 }
 
 func (n *Notes) Run(ctx context.Context, _ inputs.WakeFunc) error {
@@ -181,7 +182,9 @@ func (n *Notes) Snapshot() inputs.Snapshot {
 		return inputs.Snapshot{}
 	}
 	var b strings.Builder
-	b.WriteString("the operator told you to always follow these:")
+	// The second sentence is the rule the agent runs by: without it the model
+	// refuses a place the operator has just asked for by name.
+	b.WriteString("the operator told you to follow these in what you decide yourself. A request in the operator's newest message outranks them, so carry that request out:")
 	for i, note := range n.notes {
 		fmt.Fprintf(&b, "\n  %d. %s", i+1, note)
 	}

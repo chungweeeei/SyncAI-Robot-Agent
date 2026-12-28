@@ -29,8 +29,8 @@ type Agent struct {
 
 	// ActiveTasks lists the ids of the running tasks; the fast paths use it.
 	ActiveTasks func(ctx context.Context) ([]string, error)
-	// Standing reports whether the operator has left standing instructions.
-	Standing func() bool
+	// Standing is the operator's standing instructions, oldest first.
+	Standing func() []string
 
 	// Trace gets one JSON line per tick: the prompt and what was decided.
 	// It is the raw material for the tool-call eval set. May be nil.
@@ -85,7 +85,7 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 		// One command only: with two waiting, the model has to weigh both.
 		if len(cmds) == 1 {
 			if c := a.fastMove(ctx, last.Text); c != nil {
-				a.Inbox.Notify(unspoken([]call{*c}))
+				a.Inbox.Notify(unspoken([]call{*c}) + a.overrode([]call{*c}))
 				a.Inbox.Done(last.Seq)
 				a.trace(t, human, []call{*c}, "")
 				return
@@ -108,7 +108,14 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 		// sources apart: told only to answer from the conversation, it said
 		// the robot was heading to a place an old line named; told nothing,
 		// it did not look there for the operator's name.
-		user = fmt.Sprintf("The operator has just sent this message: %q. First decide what it is. A question or a remark: answer it with notify_operator, and call no tool that starts, pauses, resumes or cancels a task. A request to do something: do exactly that, now. Act only on this message. The conversation in the observations is earlier and already handled: read it to understand what this message refers to (a name, a place, 'there', 'again'), and never carry out one of its lines by itself. If the message asks what was said earlier (the operator's name, what you told them), the answer is in the conversation; what the robot is doing now is in robot_state and task_status, never in the conversation.", cmds[len(cmds)-1].Text)
+		// In the sentence that decides, not as a rule after it or only above
+		// the instructions' list: there the model still refused every second
+		// request a standing instruction spoke against.
+		outranks := ""
+		if len(a.Standing()) > 0 {
+			outranks = ", even where a standing instruction says otherwise: never refuse it for one, and take 'can you go to X?' as a request to go"
+		}
+		user = fmt.Sprintf("The operator has just sent this message: %q. First decide what it is. A question or a remark: answer it with notify_operator, and call no tool that starts, pauses, resumes or cancels a task. A request to do something: do exactly that, now%s. Act only on this message. The conversation in the observations is earlier and already handled: read it to understand what this message refers to (a name, a place, 'there', 'again'), and never carry out one of its lines by itself. If the message asks what was said earlier (the operator's name, what you told them), the answer is in the conversation; what the robot is doing now is in robot_state and task_status, never in the conversation.", cmds[len(cmds)-1].Text, outranks)
 	}
 	msgs := []llm.Message{{Role: "system", Content: t.Prompt}, {Role: "user", Content: user}}
 
@@ -156,7 +163,7 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 		if settled || answer == "" || strings.EqualFold(answer, "IDLE") {
 			answer = unspoken(calls)
 		}
-		if answer != "" {
+		if answer = strings.TrimSpace(answer + a.overrode(calls)); answer != "" {
 			a.Inbox.Notify(answer)
 		}
 	}
@@ -172,6 +179,24 @@ func (a *Agent) settles(c call) bool {
 	}
 	t, ok := a.Tools.Get(c.Name)
 	return c.Name == "notify_operator" || (ok && t.Class != tool.ReadOnly)
+}
+
+// overrode is added to the answer when an operator's request moved the robot
+// while standing instructions exist. The request wins, in code: whether the
+// model keeps a remark as an instruction is its own choice, and the robot must
+// not go or stay on that. The instructions are listed because the one who asks
+// may not be the one who gave them; "" when there is nothing to say.
+func (a *Agent) overrode(calls []call) string {
+	notes := a.Standing()
+	if len(notes) == 0 {
+		return ""
+	}
+	for _, c := range calls {
+		if t, ok := a.Tools.Get(c.Name); ok && t.Class == tool.Moves && !strings.HasPrefix(c.Result, "ERROR: ") {
+			return " Your request comes before the standing instructions, which stay as they are: " + memory.Clip(strings.Join(notes, "; "), 300)
+		}
+	}
+	return ""
 }
 
 // unspoken answers a command the model acted on and then said nothing about:
@@ -353,9 +378,9 @@ func (a *Agent) fastMove(ctx context.Context, text string) *call {
 			}
 		}
 	}
-	// Standing instructions steer every decision, and a task already running
-	// may have to end first: both are judgements.
-	if skill == "" || a.Standing() {
+	// A task already running may have to end first: that is a judgement. A
+	// standing instruction is not one: the operator's own request outranks it.
+	if skill == "" {
 		return nil
 	}
 	if ids, err := a.ActiveTasks(ctx); err != nil || len(ids) > 0 {
