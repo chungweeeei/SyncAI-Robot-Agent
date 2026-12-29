@@ -253,3 +253,20 @@ func TestHistory(t *testing.T) {
 		t.Fatalf("%d lines of %d runes at most, want %d: the lines together are bounded too", n, historyLine, historyRunes/(historyLine+1))
 	}
 }
+
+// A command left behind by Done gets a wake of its own, or it would wait for
+// the slow timer.
+func TestDoneWakesForWhatIsLeft(t *testing.T) {
+	in, _ := New("", "", false, "", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	wakes := 0
+	in.wake = func(string) { wakes++ }
+	first, _ := in.add("stop")
+	second, _ := in.add("what is the battery?")
+	wakes = 0
+	if in.Done(first.Seq); wakes != 1 {
+		t.Fatalf("%d wakes with a command left, want 1", wakes)
+	}
+	if in.Done(second.Seq); wakes != 1 {
+		t.Fatalf("%d wakes with none left, want no more", wakes)
+	}
+}

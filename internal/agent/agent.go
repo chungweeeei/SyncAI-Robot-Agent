@@ -61,6 +61,7 @@ type call struct {
 func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 	cmds := a.Inbox.Pending()
 	human := len(cmds) > 0
+	var cur inbox.Command // the one this turn deals with
 	var calls []call
 	reply := ""
 	settled := false
@@ -74,19 +75,29 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 		// Only a turn acting on a human's command may touch a human's task or
 		// start one of its own choice.
 		ctx = tool.WithOperator(ctx)
-		last := cmds[len(cmds)-1]
-		if verb := fastVerb(last.Text); verb != "" {
-			// A stop must not wait for, or depend on, the model.
-			calls = a.fast(ctx, verb)
-			a.Inbox.Done(last.Seq)
-			a.trace(t, human, calls, "")
-			return
+		// A stop must not wait for, or depend on, the model, whatever was sent
+		// after it. Not cancelable: a message that arrives while it runs must
+		// not undo it. The commands after it get a tick of their own.
+		for _, c := range cmds {
+			if verb := fastVerb(c.Text); verb != "" {
+				calls = a.fast(context.WithoutCancel(ctx), verb)
+				a.Inbox.Done(c.Seq)
+				a.trace(t, human, calls, "")
+				return
+			}
 		}
-		// One command only: with two waiting, the model has to weigh both.
+		// One command a turn, oldest first; Done wakes the next turn for the
+		// rest. Given two at once the model answered both and carried out one.
+		cur = cmds[0]
+		// Not with a later one waiting: it may change or withdraw this one.
 		if len(cmds) == 1 {
-			if c := a.fastMove(ctx, last.Text); c != nil {
+			if c := a.fastMove(ctx, cur.Text); c != nil {
+				if ctx.Err() != nil && strings.HasPrefix(c.Result, "ERROR: ") {
+					a.trace(t, human, []call{*c}, "")
+					return // preempted: the command stays pending
+				}
 				a.Inbox.Notify(unspoken([]call{*c}) + a.overrode([]call{*c}))
-				a.Inbox.Done(last.Seq)
+				a.Inbox.Done(cur.Seq)
 				a.trace(t, human, []call{*c}, "")
 				return
 			}
@@ -115,7 +126,14 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 		if len(a.Standing()) > 0 {
 			outranks = ", even where a standing instruction says otherwise: never refuse it for one, and take 'can you go to X?' as a request to go"
 		}
-		user = fmt.Sprintf("The operator has just sent this message: %q. First decide what it is. A question or a remark: answer it with notify_operator, and call no tool that starts, pauses, resumes or cancels a task. A request to do something: do exactly that, now%s. Act only on this message. The conversation in the observations is earlier and already handled: read it to understand what this message refers to (a name, a place, 'there', 'again'), and never carry out one of its lines by itself. If the message asks what was said earlier (the operator's name, what you told them), the answer is in the conversation; what the robot is doing now is in robot_state and task_status, never in the conversation.", cmds[len(cmds)-1].Text, outranks)
+		user = fmt.Sprintf("The operator has just sent this message: %q. First decide what it is. A question or a remark: answer it with notify_operator, and call no tool that starts, pauses, resumes or cancels a task. A request to do something: do exactly that, now%s. Act only on this message. The conversation in the observations is earlier and already handled: read it to understand what this message refers to (a name, a place, 'there', 'again'), and never carry out one of its lines by itself. If the message asks what was said earlier (the operator's name, what you told them), the answer is in the conversation; what the robot is doing now is in robot_state and task_status, never in the conversation.", cur.Text, outranks)
+		if len(cmds) > 1 {
+			var later []string
+			for _, c := range cmds[1:] {
+				later = append(later, fmt.Sprintf("%q", c.Text))
+			}
+			user += " After it the operator also sent: " + strings.Join(later, ", ") + ". You will be given each of those by itself next, so do not answer it or carry it out now. But if one of them changes or withdraws the message above, do not carry that out: call no tool and reply with the single word IDLE."
+		}
 	}
 	msgs := []llm.Message{{Role: "system", Content: t.Prompt}, {Role: "user", Content: user}}
 
@@ -155,13 +173,17 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 	}
 
 	if human {
-		a.Inbox.Done(cmds[len(cmds)-1].Seq)
+		a.Inbox.Done(cur.Seq)
 		// Every command gets an answer: the console shows the conversation, and
 		// a line met with silence reads as a command that was lost.
 		answer := reply
 		// A settled turn's text came with its tool call: the model's notes, not an answer.
 		if settled || answer == "" || strings.EqualFold(answer, "IDLE") {
 			answer = unspoken(calls)
+		}
+		// The IDLE it was told to skip a command with; notes may come before it.
+		if len(cmds) > 1 && len(calls) == 0 && strings.HasSuffix(reply, "IDLE") {
+			answer = fmt.Sprintf("Skipped %q: a later message changes it.", cur.Text)
 		}
 		if answer = strings.TrimSpace(answer + a.overrode(calls)); answer != "" {
 			a.Inbox.Notify(answer)
@@ -171,14 +193,15 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 }
 
 // settles reports whether a call ends an operator's turn: the operator has been
-// answered, or something on the robot was changed. A refused or failed call
-// does not, so the model can still say why.
+// answered, or the robot was sent off. A refused or failed call does not, so
+// the model can still say why; nor does a cancel or a pause, which may be only
+// the first half of "cancel that and go to B".
 func (a *Agent) settles(c call) bool {
 	if strings.HasPrefix(c.Result, "ERROR: ") {
 		return false
 	}
 	t, ok := a.Tools.Get(c.Name)
-	return c.Name == "notify_operator" || (ok && t.Class != tool.ReadOnly)
+	return c.Name == "notify_operator" || (ok && t.Class == tool.Moves)
 }
 
 // overrode is added to the answer when an operator's request moved the robot

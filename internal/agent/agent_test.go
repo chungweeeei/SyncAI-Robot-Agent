@@ -290,14 +290,16 @@ func TestOperatorTurnEndsOnceSettled(t *testing.T) {
 		calls int
 		want  string
 	}{
-		"changed something": {noted("cancel_task", `{"id":"robot01-goal-1"}`), 1, "cancel_task: canceled"},
-		"answered":          {noted("notify_operator", `{"message":"89%"}`), 1, "89%"},
-		"only looked":       {noted("look", `{}`), 2, "look: seen"},
-		"the call failed":   {noted("nope", `{}`), 2, `nope: ERROR: unknown tool "nope"`},
+		"sent the robot off": {noted("go_to_place", `{"name":"B"}`), 1, "Going to B."},
+		"only canceled":      {noted("cancel_task", `{"id":"robot01-goal-1"}`), 2, "cancel_task: canceled"},
+		"answered":           {noted("notify_operator", `{"message":"89%"}`), 1, "89%"},
+		"only looked":        {noted("look", `{}`), 2, "look: seen"},
+		"the call failed":    {noted("nope", `{}`), 2, `nope: ERROR: unknown tool "nope"`},
 	} {
 		f := newFixture(t, tc.first, llm.Message{Role: "assistant", Content: "IDLE"})
 		_ = f.Tools.Add(
 			tool.Tool{Name: "look", Run: func(context.Context, json.RawMessage) (string, error) { return "seen", nil }},
+			tool.Tool{Name: "go_to_place", Class: tool.Moves, Run: func(context.Context, json.RawMessage) (string, error) { return "dispatched", nil }},
 			tool.Tool{Name: "notify_operator", Run: func(_ context.Context, a json.RawMessage) (string, error) {
 				var v struct{ Message string }
 				_ = json.Unmarshal(a, &v)
@@ -385,8 +387,8 @@ func TestMoveFastPath(t *testing.T) {
 			t.Errorf("%q: went %v after %d model calls; want the model to decide", text, went, llmCalls)
 		}
 	}
-	// Two commands waiting: the last one alone must not decide.
-	if went, llmCalls, _ := run("where is the robot?", "go to A"); llmCalls != 1 || len(went) != 0 {
+	// Two commands waiting: the later one may withdraw the first.
+	if went, llmCalls, _ := run("go to A", "never mind"); llmCalls != 1 || len(went) != 0 {
 		t.Errorf("two commands: went %v after %d model calls", went, llmCalls)
 	}
 	// A task is running: the model's call.
@@ -419,14 +421,103 @@ func TestCutReplyIsNotAnAnswer(t *testing.T) {
 	}
 }
 
-// The model is handed the newest command itself, quoted in its instruction.
-func TestInstructionQuotesTheNewestCommand(t *testing.T) {
+// "Cancel that and go to B", one tool a round: the cancel must not end the turn.
+func TestCancelThenGo(t *testing.T) {
+	f := newFixture(t, callMsg("cancel_task", `{"id":"robot01-goal-1"}`), callMsg("go_to_place", `{"name":"B"}`))
+	went := 0
+	_ = f.Tools.Add(tool.Tool{Name: "go_to_place", Class: tool.Moves, Run: func(context.Context, json.RawMessage) (string, error) {
+		went++
+		return "dispatched", nil
+	}})
+	say(t, f.box, "cancel the current task and go to B")
+	f.OnTick(context.Background(), tick())
+	if got := agentLines(t, f.box); len(f.canceled) != 1 || went != 1 || len(got) != 1 || got[0] != "Going to B." {
+		t.Fatalf("canceled %v, went %d times, said %q", f.canceled, went, got)
+	}
+}
+
+// A stop is carried out in code whatever was sent after it, and the later
+// command is still there for the next tick.
+func TestStopIsNotLostToALaterMessage(t *testing.T) {
+	f := newFixture(t, llm.Message{Content: "IDLE"})
+	say(t, f.box, "go to A")
+	say(t, f.box, "stop")
+	say(t, f.box, "what is the battery?")
+	f.OnTick(context.Background(), tick())
+	left := f.box.Pending()
+	if f.llm.calls != 0 || len(f.canceled) != 1 || len(left) != 1 || left[0].Text != "what is the battery?" {
+		t.Fatalf("llm calls=%d canceled=%v pending=%v", f.llm.calls, f.canceled, left)
+	}
+}
+
+// A message that arrives while a stop runs does not interrupt it.
+func TestStopIsNotPreempted(t *testing.T) {
+	f := newFixture(t, llm.Message{Content: "IDLE"})
+	f.ActiveTasks = func(ctx context.Context) ([]string, error) { return []string{"robot01-goal-1"}, ctx.Err() }
+	say(t, f.box, "stop")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f.OnTick(ctx, tick())
+	if len(f.canceled) != 1 {
+		t.Fatalf("canceled %v, said %q", f.canceled, agentLines(t, f.box))
+	}
+}
+
+// A move preempted before it was sent stays pending, and is not answered yet.
+func TestPreemptedFastMoveStaysPending(t *testing.T) {
+	f := newFixture(t, llm.Message{Content: "IDLE"})
+	f.ActiveTasks = func(context.Context) ([]string, error) { return nil, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	_ = f.Tools.Add(
+		tool.Tool{Name: "find_place", Run: func(context.Context, json.RawMessage) (string, error) { return "{}", nil }},
+		tool.Tool{Name: "go_to_place", Class: tool.Moves, Run: func(ctx context.Context, _ json.RawMessage) (string, error) {
+			cancel()
+			return "", ctx.Err()
+		}},
+	)
+	say(t, f.box, "go to A")
+	f.OnTick(ctx, tick())
+	if got := agentLines(t, f.box); len(f.box.Pending()) != 1 || len(got) != 0 {
+		t.Fatalf("pending=%d, said %q", len(f.box.Pending()), got)
+	}
+}
+
+// Two commands waiting are dealt with one a turn, oldest first.
+func TestTwoCommandsTakeATurnEach(t *testing.T) {
+	f := newFixture(t, callMsg("go_to_place", `{"name":"A"}`), llm.Message{Role: "assistant", Content: "89%"})
+	_ = f.Tools.Add(tool.Tool{Name: "go_to_place", Class: tool.Moves, Run: func(context.Context, json.RawMessage) (string, error) { return "dispatched", nil }})
+	say(t, f.box, "go to A when you are ready")
+	say(t, f.box, "what is the battery?")
+	f.OnTick(context.Background(), tick())
+	if left := f.box.Pending(); len(left) != 1 || left[0].Text != "what is the battery?" {
+		t.Fatalf("pending after the first turn = %v", left)
+	}
+	f.OnTick(context.Background(), tick())
+	if got := agentLines(t, f.box); len(f.box.Pending()) != 0 || len(got) != 2 || got[0] != "Going to A." || got[1] != "89%" {
+		t.Fatalf("pending=%d, said %q", len(f.box.Pending()), got)
+	}
+}
+
+// A command a later one withdraws is skipped, and the model's notes are not shown.
+func TestWithdrawnCommandIsSkipped(t *testing.T) {
+	f := newFixture(t, llm.Message{Role: "assistant", Content: "The second message withdraws the first.\n\nIDLE"})
+	say(t, f.box, "go to A")
+	say(t, f.box, "never mind")
+	f.OnTick(context.Background(), tick())
+	if got := agentLines(t, f.box); len(f.box.Pending()) != 1 || len(got) != 1 || got[0] != `Skipped "go to A": a later message changes it.` {
+		t.Fatalf("pending=%d, said %q", len(f.box.Pending()), got)
+	}
+}
+
+// The model is handed the command itself, quoted in its instruction, and told
+// of the ones sent after it.
+func TestInstructionQuotesTheCommand(t *testing.T) {
 	f := newFixture(t, llm.Message{Role: "assistant", Content: "IDLE"})
 	say(t, f.box, "where is the robot?")
 	say(t, f.box, "機器人現在在哪裡？")
 	f.OnTick(context.Background(), tick())
 	user := f.llm.seen[0][1].Content
-	if !strings.Contains(user, `"機器人現在在哪裡？"`) || strings.Contains(user, "where is the robot?") {
+	if !strings.Contains(user, `just sent this message: "where is the robot?"`) || !strings.Contains(user, `also sent: "機器人現在在哪裡？"`) {
 		t.Fatalf("instruction = %q", user)
 	}
 }

@@ -244,14 +244,19 @@ func (in *Inbox) Pending() []Command {
 
 // Done marks every command up to seq as handled. A turn that was preempted
 // does not call it, so its commands are still pending for the next turn.
+// Commands left over wake the runtime: their own wake may be spent already.
 func (in *Inbox) Done(seq int) {
 	in.mu.Lock()
-	defer in.mu.Unlock()
 	i := 0
 	for i < len(in.pending) && in.pending[i].Seq <= seq {
 		i++
 	}
 	in.pending = in.pending[i:]
+	wake, left := in.wake, len(in.pending) > 0
+	in.mu.Unlock()
+	if left && wake != nil {
+		wake(WakeReason)
+	}
 }
 
 // Notify keeps a message for the operator (GET /conversation, GET /messages)
@@ -324,7 +329,11 @@ func (in *Inbox) Snapshot() inputs.Snapshot {
 	}
 	now := time.Now()
 	var b strings.Builder
-	b.WriteString("the operator's newest message, waiting for your answer or action:")
+	if len(in.pending) == 1 {
+		b.WriteString("the operator's newest message, waiting for your answer or action:")
+	} else {
+		b.WriteString("the operator's newest messages, oldest first, waiting to be dealt with one at a time:")
+	}
 	for _, c := range in.pending {
 		// %q keeps the operator's words inside quotes so they read as data.
 		fmt.Fprintf(&b, "\n  - (%ds ago) %q", int(now.Sub(c.At).Seconds()), c.Text)

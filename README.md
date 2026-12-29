@@ -88,8 +88,11 @@ code (`internal/agent`), not in the prompt, so they hold whatever the model:
   charger", "回去充電") runs its tool or skill without the model (`fastVerb`,
   `fastMove`). Anything else is the model's: a question, "don't go to A", a
   place the map does not have, two commands waiting, a robot already on a task.
-- An operator's turn ends once `notify_operator` or a state-changing tool has
-  worked; the model is not asked again. A move it did not announce is answered
+- An operator's turn ends once `notify_operator` or a tool that moves the robot
+  has worked; the model is not asked again. A cancel or a pause does not end it
+  ("cancel that and go to B").
+- Commands that wait together are dealt with one a turn, oldest first. The model
+  is shown the later ones, to skip a command they change or withdraw. A move it did not announce is answered
   with a fixed line ("Going to H (30.9 m).").
 - `llm.extra_body.max_tokens` (`config/dog.json`) bounds one reply. A reply
   cut there is answered "I could not settle on an answer to that...", never
@@ -125,5 +128,7 @@ wrong place. Leave the model its notes.
   lower level (20, 10 %), and only after a human's task has ended.
 - The agent cancels or pauses a human's task only on an operator's command.
 - Cancel and pause are never blocked by the robot's state.
+- A stop word is carried out in code even when other messages follow it, and a
+  message that arrives meanwhile does not interrupt it.
 
 Design notes: `proposal.md`, `docs/runtime-agent-plan.md`.
