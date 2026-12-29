@@ -89,16 +89,21 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 		// One command a turn, oldest first; Done wakes the next turn for the
 		// rest. Given two at once the model answered both and carried out one.
 		cur = cmds[0]
+		// "cancel that and go to B": the cancel is as urgent as one by itself.
+		if rest := afterCancel(cur.Text); rest != "" {
+			calls = a.fast(context.WithoutCancel(ctx), "cancel")
+			cur.Text = rest
+		}
 		// Not with a later one waiting: it may change or withdraw this one.
 		if len(cmds) == 1 {
 			if c := a.fastMove(ctx, cur.Text); c != nil {
 				if ctx.Err() != nil && strings.HasPrefix(c.Result, "ERROR: ") {
-					a.trace(t, human, []call{*c}, "")
+					a.trace(t, human, append(calls, *c), "")
 					return // preempted: the command stays pending
 				}
 				a.Inbox.Notify(unspoken([]call{*c}) + a.overrode([]call{*c}))
 				a.Inbox.Done(cur.Seq)
-				a.trace(t, human, []call{*c}, "")
+				a.trace(t, human, append(calls, *c), "")
 				return
 			}
 		}
@@ -127,6 +132,10 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 			outranks = ", even where a standing instruction says otherwise: never refuse it for one, and take 'can you go to X?' as a request to go"
 		}
 		user = fmt.Sprintf("The operator has just sent this message: %q. First decide what it is. A question or a remark: answer it with notify_operator, and call no tool that starts, pauses, resumes or cancels a task. A request to do something: do exactly that, now%s. Act only on this message. The conversation in the observations is earlier and already handled: read it to understand what this message refers to (a name, a place, 'there', 'again'), and never carry out one of its lines by itself. If the message asks what was said earlier (the operator's name, what you told them), the answer is in the conversation; what the robot is doing now is in robot_state and task_status, never in the conversation.", cur.Text, outranks)
+		// The observations are from before the cancel and still show the task.
+		if len(calls) > 0 {
+			user += " The operator also asked to cancel the running task first. That has been dealt with just now, after the observations were taken: " + calls[len(calls)-1].Result + "."
+		}
 		if len(cmds) > 1 {
 			var later []string
 			for _, c := range cmds[1:] {
@@ -135,6 +144,7 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 			user += " After it the operator also sent: " + strings.Join(later, ", ") + ". You will be given each of those by itself next, so do not answer it or carry it out now. But if one of them changes or withdraws the message above, do not carry that out: call no tool and reply with the single word IDLE."
 		}
 	}
+	ran := len(calls) // by code, before the model
 	msgs := []llm.Message{{Role: "system", Content: t.Prompt}, {Role: "user", Content: user}}
 
 	for round := 0; round < a.MaxRounds; round++ {
@@ -179,10 +189,10 @@ func (a *Agent) OnTick(ctx context.Context, t runtime.Tick) {
 		answer := reply
 		// A settled turn's text came with its tool call: the model's notes, not an answer.
 		if settled || answer == "" || strings.EqualFold(answer, "IDLE") {
-			answer = unspoken(calls)
+			answer = unspoken(calls[ran:])
 		}
 		// The IDLE it was told to skip a command with; notes may come before it.
-		if len(cmds) > 1 && len(calls) == 0 && strings.HasSuffix(reply, "IDLE") {
+		if len(cmds) > 1 && len(calls) == ran && strings.HasSuffix(reply, "IDLE") {
 			answer = fmt.Sprintf("Skipped %q: a later message changes it.", cur.Text)
 		}
 		if answer = strings.TrimSpace(answer + a.overrode(calls)); answer != "" {
@@ -361,16 +371,63 @@ func (a *Agent) fast(ctx context.Context, verb string) []call {
 	return calls
 }
 
-// fastVerb maps a command that is exactly a stop word to the tool verb.
-// Anything longer ("stop by the kitchen") goes to the model.
+// stopRes match a command that is only a stop or a pause, in a word or as a
+// sentence ("please cancel the current task", "請取消目前的任務"): asking the
+// model takes 6 to 11 s, and the robot walks on meanwhile. Anchored at both
+// ends: "don't cancel it", "取消了嗎？" and "stop by the kitchen" go to the
+// model. For "cancel that and go to B" see afterCancel.
+var stopRes = func() (res []struct {
+	verb string
+	re   *regexp.Regexp
+}) {
+	for _, v := range []struct{ verb, en, zh string }{
+		{"pause", `pause|hold on|hold`, `暫停|停一下|等一下`},
+		{"cancel", `stop|cancel|abort|halt`, `停下來|停下|停止|停|取消|中止|終止`},
+	} {
+		for _, form := range []string{
+			`(?i)^(?:(?:please|(?:can|could|would) you|now)[ ,]+)*(?:` + v.en + `)` +
+				`(?: (?:it|that|this|moving|walking|the robot|(?:(?:all|the|this|that|your|my|current|running|active) )*(?:tasks?|missions?)))?` +
+				`(?:,? (?:please|now|right now|immediately))*$`,
+			`^(?:請|麻煩|幫我|先|立刻|立即|馬上|現在|[讓叫]?機器人)*(?:` + v.zh + `)掉?一?下?` +
+				`(?:這個|那個|目前|現在|當前|正在|執行中?|進行中?|所有|全部|的)*(?:任務|機器人|移動|前進)?吧?$`,
+			`^(?:請|麻煩|幫我|先|立刻|立即|馬上|現在)*[把將](?:這個|那個|目前|現在|當前|正在|執行中?|進行中?|所有|全部|的)*(?:任務|機器人)(?:` + v.zh + `)掉?吧?$`,
+		} {
+			res = append(res, struct {
+				verb string
+				re   *regexp.Regexp
+			}{v.verb, regexp.MustCompile(form)})
+		}
+	}
+	return res
+}()
+
+// fastVerb maps a command that is only a stop or a pause to the tool verb, ""
+// for anything else.
 func fastVerb(text string) string {
-	switch strings.ToLower(strings.Trim(strings.TrimSpace(text), ".!。！")) {
-	case "stop", "cancel", "abort", "halt", "停", "停止", "停下", "停下來", "取消", "中止":
-		return "cancel"
-	case "pause", "hold", "hold on", "暫停", "等一下":
-		return "pause"
+	text = strings.Trim(strings.TrimSpace(text), ".!。！")
+	// "can you stop?" is a request; "stop?" and "取消？" are left to the model.
+	if l := strings.ToLower(text); strings.HasPrefix(l, "can you ") || strings.HasPrefix(l, "could you ") || strings.HasPrefix(l, "would you ") {
+		text = strings.TrimRight(text, "?？")
+	}
+	for _, s := range stopRes {
+		if s.re.MatchString(text) {
+			return s.verb
+		}
 	}
 	return ""
+}
+
+var andThen = regexp.MustCompile(`(?i),? and then |,? and |,? then |, |\s*[，、,]?\s*(?:然後|接著|並且|再)\s*|[，,]`)
+
+// afterCancel is what is left of a command that starts with a whole cancel
+// ("cancel the current task and go to B" -> "go to B"), "" for any other. Not
+// for a pause: "hold on, where are you?" does not ask for one.
+func afterCancel(text string) string {
+	at := andThen.FindStringIndex(text)
+	if at == nil || fastVerb(text[:at[0]]) != "cancel" {
+		return ""
+	}
+	return strings.TrimSpace(text[at[1]:])
 }
 
 // moveRes capture the place of a command that is exactly "go to <place>".

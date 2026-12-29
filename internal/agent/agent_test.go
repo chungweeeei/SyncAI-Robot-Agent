@@ -141,7 +141,7 @@ func TestToolLoopStopsAtMaxRounds(t *testing.T) {
 
 // "stop" never reaches the model, cancels a human's task, and is consumed.
 func TestStopFastPath(t *testing.T) {
-	for _, word := range []string{"stop", " Stop! ", "停止", "取消"} {
+	for _, word := range []string{"stop", " Stop! ", "停止", "取消", "please cancel the current task", "取消目前的任務"} {
 		f := newFixture(t, llm.Message{Content: "IDLE"})
 		say(t, f.box, word)
 		f.OnTick(context.Background(), tick())
@@ -149,8 +149,24 @@ func TestStopFastPath(t *testing.T) {
 			t.Fatalf("%q: llm calls=%d canceled=%v pending=%d", word, f.llm.calls, f.canceled, len(f.box.Pending()))
 		}
 	}
-	if fastVerb("stop by the kitchen") != "" || fastVerb("go to the door") != "" {
-		t.Fatal("only an exact stop word takes the fast path")
+}
+
+// A stop said as a sentence is as fast as the word; one that is refused, asked
+// about, or only part of the message is the model's to read.
+func TestFastVerb(t *testing.T) {
+	for verb, texts := range map[string][]string{
+		"cancel": {"stop", "Cancel the current task.", "please cancel the current task", "can you stop the robot?", "stop moving now",
+			"cancel all tasks", "停", "停下來！", "取消目前的任務", "請取消目前正在執行的任務", "幫我把目前的任務取消", "取消任務吧", "讓機器人停下來", "立刻停止"},
+		"pause": {"pause", "hold on", "please pause the current task", "暫停", "停一下", "請暫停目前的任務", "先暫停一下", "把任務暫停"},
+		"": {"", "stop by the kitchen", "go to the door", "don't stop", "do not cancel the task", "stop?", "did you cancel the task?",
+			"cancel the current task and go to B", "stop charging", "cancel the task to A", "hold the door", "不要停", "不要取消任務", "取消了嗎？",
+			"停了嗎", "取消目前的任務，然後去 B", "停在 B 點", "為什麼停下來", "任務取消了", "取消剛剛說的話", "resume the task", "繼續"},
+	} {
+		for _, text := range texts {
+			if got := fastVerb(text); got != verb {
+				t.Errorf("fastVerb(%q) = %q, want %q", text, got, verb)
+			}
+		}
 	}
 }
 
@@ -423,16 +439,43 @@ func TestCutReplyIsNotAnAnswer(t *testing.T) {
 
 // "Cancel that and go to B", one tool a round: the cancel must not end the turn.
 func TestCancelThenGo(t *testing.T) {
-	f := newFixture(t, callMsg("cancel_task", `{"id":"robot01-goal-1"}`), callMsg("go_to_place", `{"name":"B"}`))
-	went := 0
-	_ = f.Tools.Add(tool.Tool{Name: "go_to_place", Class: tool.Moves, Run: func(context.Context, json.RawMessage) (string, error) {
-		went++
-		return "dispatched", nil
-	}})
-	say(t, f.box, "cancel the current task and go to B")
-	f.OnTick(context.Background(), tick())
-	if got := agentLines(t, f.box); len(f.canceled) != 1 || went != 1 || len(got) != 1 || got[0] != "Going to B." {
-		t.Fatalf("canceled %v, went %d times, said %q", f.canceled, went, got)
+	for text, rounds := range map[string]int{
+		"cancel the current task and go to B": 0, // both halves in code
+		"取消目前的任務，然後去 B":                       0,
+		"cancel it, then bring the box to B":  1, // the second half is the model's
+		"drop the patrol and go to B":         2, // all of it is
+	} {
+		replies := []llm.Message{callMsg("go_to_place", `{"name":"B"}`)}
+		if rounds == 2 {
+			replies = append([]llm.Message{callMsg("cancel_task", `{"id":"robot01-goal-1"}`)}, replies...)
+		}
+		f := newFixture(t, replies...)
+		f.ActiveTasks = func(context.Context) ([]string, error) {
+			if len(f.canceled) > 0 {
+				return nil, nil
+			}
+			return []string{"robot01-goal-1"}, nil
+		}
+		went := 0
+		_ = f.Tools.Add(tool.Tool{Name: "find_place", Run: func(context.Context, json.RawMessage) (string, error) { return "{}", nil }})
+		_ = f.Tools.Add(tool.Tool{Name: "go_to_place", Class: tool.Moves, Run: func(context.Context, json.RawMessage) (string, error) {
+			went++
+			return "dispatched", nil
+		}})
+		say(t, f.box, text)
+		f.OnTick(context.Background(), tick())
+		got := agentLines(t, f.box)
+		if f.llm.calls != rounds || len(f.canceled) != 1 || went != 1 || len(f.box.Pending()) != 0 || got[len(got)-1] != "Going to B." {
+			t.Errorf("%q: llm calls %d, canceled %v, went %d times, said %q", text, f.llm.calls, f.canceled, went, got)
+		}
+		if rounds == 1 && !strings.Contains(f.llm.seen[0][1].Content, "dealt with just now, after the observations were taken: canceled") {
+			t.Errorf("the model must be told of the cancel: %q", f.llm.seen[0][1].Content)
+		}
+	}
+	for _, text := range []string{"cancel the current task", "don't stop, go to B", "stop by A and go to B", "hold on, where are you?", "取消了嗎，然後呢", "go to A and stop"} {
+		if rest := afterCancel(text); rest != "" {
+			t.Errorf("afterCancel(%q) = %q", text, rest)
+		}
 	}
 }
 

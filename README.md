@@ -83,10 +83,11 @@ A reply costs one model call per round: the prompt is read again, then every
 token is written at the model's pace. These rules keep that down. They are in
 code (`internal/agent`), not in the prompt, so they hold whatever the model:
 
-- A command that is exactly a stop word, exactly "go to <a place the map has>"
-  ("去 A 點", "回到 A 點") or exactly a charge sentence ("go back to the
-  charger", "回去充電") runs its tool or skill without the model (`fastVerb`,
-  `fastMove`). Anything else is the model's: a question, "don't go to A", a
+- A command that is only a stop or a pause ("stop", "取消目前的任務"), exactly
+  "go to <a place the map has>" ("去 A 點", "回到 A 點") or exactly a charge
+  sentence ("go back to the charger", "回去充電") runs its tool or skill without
+  the model (`fastVerb`, `fastMove`). In "cancel that and go to B" the cancel
+  runs at once, then the rest is read (`afterCancel`). Anything else is the model's: a question, "don't go to A", a
   place the map does not have, two commands waiting, a robot already on a task.
 - An operator's turn ends once `notify_operator` or a tool that moves the robot
   has worked; the model is not asked again. A cancel or a pause does not end it
@@ -128,7 +129,9 @@ wrong place. Leave the model its notes.
   lower level (20, 10 %), and only after a human's task has ended.
 - The agent cancels or pauses a human's task only on an operator's command.
 - Cancel and pause are never blocked by the robot's state.
-- A stop word is carried out in code even when other messages follow it, and a
-  message that arrives meanwhile does not interrupt it.
+- A message that is only a stop or a pause, a word or a sentence ("取消目前的任務"),
+  is carried out in code, without the model, even when other messages
+  follow it, and a message that arrives meanwhile does not interrupt it. So is the
+  cancel in "cancel the current task and go to B", before the rest is read.
 
 Design notes: `proposal.md`, `docs/runtime-agent-plan.md`.
