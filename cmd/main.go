@@ -55,7 +55,8 @@ func run(configPath string, printPrompt bool, log *slog.Logger) error {
 	sensorBE := backend.NewClient(cfg.Backend.URL, time.Second).WithLogin(cfg.Backend.Username, cfg.Backend.Password)
 	toolBE := backend.NewClient(cfg.Backend.URL, 10*time.Second).WithLogin(cfg.Backend.Username, cfg.Backend.Password)
 
-	robot := inputs.NewRobotState(sensorBE, inputs.DefaultRobotStateConfig())
+	robotCfg := inputs.DefaultRobotStateConfig().WithChargeAt(cfg.ChargeAtPct)
+	robot := inputs.NewRobotState(sensorBE, robotCfg)
 	tasks := inputs.NewTaskStatus(sensorBE, inputs.DefaultTaskStatusConfig())
 	box := inbox.New(cfg.Inbox.Addr, cfg.Inbox.Token, log)
 	mem, err := memory.OpenLog(filepath.Join(cfg.MemoryDir, "episodes.jsonl"), 10)
@@ -94,6 +95,7 @@ func run(configPath string, printPrompt bool, log *slog.Logger) error {
 			Timeout: time.Duration(cfg.LLM.TimeoutSeconds * float64(time.Second)), ExtraBody: cfg.LLM.ExtraBody,
 		}),
 		Tools: reg, Inbox: box, Mem: mem, Log: log, Trace: trace, MaxRounds: 5,
+		Robot: robot.Current, ChargeLevels: robotCfg.BatteryThresholds,
 		ActiveTasks: func(ctx context.Context) ([]string, error) {
 			list, err := toolBE.GetActiveTasks(ctx)
 			ids := make([]string, 0, len(list.Tasks))

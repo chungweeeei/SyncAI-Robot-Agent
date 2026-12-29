@@ -17,9 +17,10 @@
     "name": "return_to_charge",
     "description": "Stop the agent's own tasks and go to the charging dock. Never stops a human's task: it is refused while one is running.",
     "steps": [
-      { "tool": "cancel_own_tasks" },
       { "tool": "find_place", "args": { "type": "CHARGE" } },
-      { "tool": "dispatch_task", "args": { "steps": [ { "type": "CHARGE", "x": "${2.x}", "y": "${2.y}", "theta": "${2.theta}", "z": "${2.z}" } ] } }
+      { "tool": "preview_route", "args": { "x": "${1.x}", "y": "${1.y}", "theta": "${1.theta}", "z": "${1.z}" } },
+      { "tool": "cancel_own_tasks" },
+      { "tool": "dispatch_task", "args": { "steps": [ { "type": "CHARGE", "x": "${1.x}", "y": "${1.y}", "theta": "${1.theta}", "z": "${1.z}" } ] } }
     ]
   }
 ]

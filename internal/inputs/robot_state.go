@@ -50,6 +50,20 @@ func DefaultRobotStateConfig() RobotStateConfig {
 	}
 }
 
+// WithChargeAt sets the level the agent goes to charge at: marked LOW in the
+// text, and the highest one that wakes the agent.
+func (c RobotStateConfig) WithChargeAt(pct int) RobotStateConfig {
+	c.BatteryLowPct = pct
+	th := []int{pct}
+	for _, t := range c.BatteryThresholds {
+		if t < pct {
+			th = append(th, t)
+		}
+	}
+	c.BatteryThresholds = th
+	return c
+}
+
 // The strings below match the values returned by the backend.
 const (
 	ModeAuto        = "AUTO"
@@ -62,6 +76,7 @@ const (
 
 	// Only a human can clear these two states (POST /robot/state); the agent has no tool for it.
 	StateError         = "ERROR"
+	StateCharging      = "CHARGING"
 	StateUninitialized = "UNINITIALIZED"
 )
 
@@ -188,11 +203,11 @@ func (s *RobotState) poll(ctx context.Context, wake WakeFunc) {
 	switch {
 	case s.prev == nil:
 		// First time online: no transition comparison, the state is all in Text; battery thresholds start from the current level with no extra wake.
-		s.battNotify = batteryLevel(cur.Battery, s.cfg.BatteryThresholds)
+		s.battNotify = BatteryLevel(cur.Battery, s.cfg.BatteryThresholds)
 		wake("robot_state:online")
 	case s.stale:
 		// Reconnected: do not wake for each difference across the outage, send a single recovered.
-		s.battNotify = batteryLevel(cur.Battery, s.cfg.BatteryThresholds)
+		s.battNotify = BatteryLevel(cur.Battery, s.cfg.BatteryThresholds)
 		s.stale = false
 		wake("robot_state:recovered")
 	default:
@@ -294,15 +309,15 @@ func transitions(prev, cur RobotStatus, battNotify int, cfg RobotStateConfig) ([
 	for battNotify != 0 && cur.Battery >= battNotify+cfg.BatteryHysteresis {
 		battNotify = nextHigher(th, battNotify)
 	}
-	if lvl := batteryLevel(cur.Battery, th); lvl != 0 && (battNotify == 0 || lvl < battNotify) {
+	if lvl := BatteryLevel(cur.Battery, th); lvl != 0 && (battNotify == 0 || lvl < battNotify) {
 		r = append(r, fmt.Sprintf("battery_low_%d", lvl))
 		battNotify = lvl
 	}
 	return r, battNotify
 }
 
-// batteryLevel returns the lowest threshold pct has reached (pct <= threshold); 0 if above all thresholds.
-func batteryLevel(pct int, thresholds []int) int {
+// BatteryLevel returns the lowest threshold pct has reached (pct <= threshold); 0 if above all thresholds.
+func BatteryLevel(pct int, thresholds []int) int {
 	lvl := 0
 	for _, t := range thresholds {
 		if pct <= t && (lvl == 0 || t < lvl) {

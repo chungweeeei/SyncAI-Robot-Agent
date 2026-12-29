@@ -139,6 +139,9 @@ func Builtin(d Deps) []Tool {
 				if err := canTouch(ctx, argID(args)); err != nil {
 					return err
 				}
+				if !FromOperator(ctx) {
+					return errors.New("only an operator's command may resume a task")
+				}
 				return d.robotReady(true)
 			},
 			Run: func(ctx context.Context, args json.RawMessage) (string, error) {
@@ -198,6 +201,14 @@ func Builtin(d Deps) []Tool {
 			Description: "Cancel every running task that this agent dispatched (never a human's) and wait until they have stopped.",
 			Params:      obj(nil),
 			Class:       Safer,
+			// The model once called this for a low battery, which would cancel
+			// the very charge that is under way.
+			Check: func(ctx context.Context, _ json.RawMessage) error {
+				if !FromOperator(ctx) && !onLowBattery(ctx) {
+					return errors.New("no operator command is waiting")
+				}
+				return nil
+			},
 			Run: func(ctx context.Context, _ json.RawMessage) (string, error) {
 				list, err := d.BE.GetActiveTasks(ctx)
 				if err != nil {
@@ -336,6 +347,11 @@ func (d Deps) canDispatch(ctx context.Context, steps []step) error {
 	if err := d.robotReady(needPose); err != nil {
 		return err
 	}
+	if !FromOperator(ctx) {
+		if err := mayActAlone(ctx, steps); err != nil {
+			return err
+		}
+	}
 	// Asked live, not read from the task_status sensor: that one lags a poll
 	// behind, and a cancel-then-dispatch must see the slot free at once.
 	list, err := d.BE.GetActiveTasks(ctx)
@@ -347,6 +363,18 @@ func (d Deps) canDispatch(ctx context.Context, steps []step) error {
 			continue // the cached list still shows a task that has just ended
 		}
 		return fmt.Errorf("task %s is already running; one task at a time", t.ID)
+	}
+	return nil
+}
+
+// mayActAlone is policy: with no operator command waiting, the only task the
+// agent may start is the charge its code starts on a low battery. In code, not
+// only in the prompt: the model has re-run an old command it read in its memory.
+func mayActAlone(ctx context.Context, steps []step) error {
+	for _, s := range steps {
+		if s.Type != "CHARGE" || !onLowBattery(ctx) {
+			return errors.New("no operator command is waiting; the only task that starts by itself is the charge on a low battery")
+		}
 	}
 	return nil
 }

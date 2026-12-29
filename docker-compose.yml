@@ -1,0 +1,30 @@
+# The agent alone. The backend (:3000) and the model server (:11434) are
+# expected to be running already and reachable on this host's localhost.
+name: syncai-robot-agent
+
+services:
+  agent:
+    build: .
+    image: syncai-robot-agent
+    container_name: syncai_agent
+    restart: unless-stopped
+    # The inbox binds 127.0.0.1:8090 and has no token by default: on the host's
+    # network it stays local, where a bridge would need it on 0.0.0.0.
+    network_mode: host
+    environment:
+      TZ: ${TZ:-Asia/Taipei}
+      # Empty means config/dog.json's own default.
+      SYNCAI_BACKEND_URL: ${SYNCAI_BACKEND_URL:-}
+      SYNCAI_BACKEND_USER: ${SYNCAI_BACKEND_USER:-}
+      SYNCAI_BACKEND_PASSWORD: ${SYNCAI_BACKEND_PASSWORD:-}
+      AGENT_LLM_URL: ${AGENT_LLM_URL:-}
+      AGENT_LLM_MODEL: ${AGENT_LLM_MODEL:-}
+      AGENT_INBOX_ADDR: ${AGENT_INBOX_ADDR:-}
+      AGENT_INBOX_TOKEN: ${AGENT_INBOX_TOKEN:-}
+    volumes:
+      # Mounted over the image's copy: edit dry_run or a prompt, then restart.
+      - ./config:/app/config:ro
+      - memory:/app/memory
+
+volumes:
+  memory:

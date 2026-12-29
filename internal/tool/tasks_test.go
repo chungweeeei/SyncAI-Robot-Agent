@@ -67,7 +67,7 @@ func (f *fakeBE) RoutePreview(context.Context, backend.Pose) (backend.Route, err
 }
 
 func okRobot() inputs.RobotStatus {
-	return inputs.RobotStatus{RobotID: "robot01", Mode: "AUTO", Motion: "STAND", State: "IDLE", PoseValid: true, Map: "dp1f"}
+	return inputs.RobotStatus{RobotID: "robot01", Mode: "AUTO", Motion: "STAND", State: "IDLE", PoseValid: true, Map: "dp1f", Battery: 80}
 }
 
 func newReg(t *testing.T, be *fakeBE, robot *inputs.RobotStatus, dry bool) *Registry {
@@ -106,7 +106,7 @@ func TestDispatchGuard(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			be, robot := &fakeBE{}, okRobot()
 			c.mutate(&robot, be)
-			out, err := newReg(t, be, &robot, false).Call(context.Background(), "dispatch_task", json.RawMessage(moveArgs))
+			out, err := newReg(t, be, &robot, false).Call(WithOperator(context.Background()), "dispatch_task", json.RawMessage(moveArgs))
 			if c.want == "" {
 				if err != nil || len(be.posted) != 1 || !Owned(be.posted[0].ID) || be.posted[0].MapName != "dp1f" {
 					t.Fatalf("want one owned dispatch on dp1f, got out=%q err=%v posted=%+v", out, err, be.posted)
@@ -115,6 +115,40 @@ func TestDispatchGuard(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), c.want) || len(be.posted) != 0 {
 				t.Fatalf("want refusal containing %q and nothing posted, got err=%v posted=%d", c.want, err, len(be.posted))
+			}
+		})
+	}
+}
+
+// Policy: with no operator command waiting nothing starts or resumes, but the
+// charge the agent's code starts on a low battery.
+func TestActsAloneOnlyToCharge(t *testing.T) {
+	const charge = `{"type":"CHARGE","x":5,"y":6,"theta":180}`
+	const move = `{"type":"MOVE","x":1,"y":2,"theta":90}`
+	alone, low := context.Background(), WithLowBattery(context.Background())
+	cases := []struct {
+		name, tool, args string
+		ctx              context.Context
+		allowed          bool
+	}{
+		{"move", "dispatch_task", `{"steps":[` + move + `]}`, alone, false},
+		{"speak", "speak", `{"text":"hello"}`, alone, false},
+		{"resume own task", "resume_task", `{"id":"robot01-agent-7"}`, alone, false},
+		{"cancel own tasks", "cancel_own_tasks", `{}`, alone, false},
+		{"charge the model chose", "dispatch_task", `{"steps":[` + charge + `]}`, alone, false},
+		{"low battery: charge", "dispatch_task", `{"steps":[` + charge + `]}`, low, true},
+		{"low battery: cancel own tasks", "cancel_own_tasks", `{}`, low, true},
+		{"low battery: move then charge", "dispatch_task", `{"steps":[` + move + `,` + charge + `]}`, low, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			be, robot := &fakeBE{}, okRobot()
+			reg := newReg(t, be, &robot, false)
+			if _, err := reg.Call(c.ctx, c.tool, json.RawMessage(c.args)); (err == nil) != c.allowed || (!c.allowed && len(be.posted) != 0) {
+				t.Fatalf("alone: err=%v posted=%d, want allowed=%v", err, len(be.posted), c.allowed)
+			}
+			if _, err := reg.Call(WithOperator(context.Background()), c.tool, json.RawMessage(c.args)); err != nil {
+				t.Fatalf("on an operator's command: %v", err)
 			}
 		})
 	}
@@ -148,7 +182,7 @@ func TestCancelOwnership(t *testing.T) {
 
 func TestCancelOwnTasksLeavesHumanTasks(t *testing.T) {
 	be, robot := &fakeBE{active: []string{"robot01-goal-1", "robot01-agent-2"}}, okRobot()
-	if _, err := newReg(t, be, &robot, false).Call(context.Background(), "cancel_own_tasks", nil); err != nil {
+	if _, err := newReg(t, be, &robot, false).Call(WithOperator(context.Background()), "cancel_own_tasks", nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(be.canceled) != 1 || be.canceled[0] != "robot01-agent-2" {
@@ -159,12 +193,12 @@ func TestCancelOwnTasksLeavesHumanTasks(t *testing.T) {
 func TestDryRunChecksButDoesNotAct(t *testing.T) {
 	be, robot := &fakeBE{}, okRobot()
 	reg := newReg(t, be, &robot, true)
-	out, err := reg.Call(context.Background(), "dispatch_task", json.RawMessage(moveArgs))
+	out, err := reg.Call(WithOperator(context.Background()), "dispatch_task", json.RawMessage(moveArgs))
 	if err != nil || out != DryRunResult || len(be.posted) != 0 {
 		t.Fatalf("dry run: out=%q err=%v posted=%d", out, err, len(be.posted))
 	}
 	robot.State = "ERROR"
-	if _, err := reg.Call(context.Background(), "dispatch_task", json.RawMessage(moveArgs)); err == nil {
+	if _, err := reg.Call(WithOperator(context.Background()), "dispatch_task", json.RawMessage(moveArgs)); err == nil {
 		t.Fatal("a dry run must still show the guard's refusal")
 	}
 	if out, err := reg.Call(context.Background(), "find_place", json.RawMessage(`{"name":"door"}`)); err != nil || !strings.Contains(out, `"x":1`) {

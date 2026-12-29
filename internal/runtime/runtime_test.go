@@ -80,7 +80,7 @@ Current observations:
 - robot_state: battery 80%.
 - task_status: no active task.
 
-Decide whether anything needs doing right now. If nothing does, call no tool and reply with the single word IDLE.`
+Decide whether anything needs doing right now. If nothing does, your whole reply is the single word IDLE.`
 	if got != want {
 		t.Fatalf("prompt:\n%s\n\nwant:\n%s", got, want)
 	}

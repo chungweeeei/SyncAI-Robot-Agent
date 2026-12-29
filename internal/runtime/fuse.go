@@ -39,6 +39,6 @@ func Fuse(cfg PromptConfig, now time.Time, observations []string) string {
 	}
 	add(cfg.SystemPromptExamples)
 	// Not OM1's "What will you do next?": a background agent should do nothing on most ticks.
-	add("Decide whether anything needs doing right now. If nothing does, call no tool and reply with the single word IDLE.")
+	add("Decide whether anything needs doing right now. If nothing does, your whole reply is the single word IDLE.")
 	return strings.Join(sections, "\n\n")
 }

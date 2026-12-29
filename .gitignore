@@ -13,5 +13,8 @@ go.work.sum
 .idea/
 .DS_Store
 
+# Credentials
+.env
+
 # Agent runtime data (episodes, notes, trace)
 /memory/
